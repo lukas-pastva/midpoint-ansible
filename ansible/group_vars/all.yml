@@ -33,6 +33,42 @@ midpoint_proxy_port: 8443
 midpoint_proxy_cert_name: "{{ inventory_hostname }}"
 midpoint_proxy_cert_dir: /etc/nginx/tls
 
+# Monitoring, off by default: metrics of midPoint and of the server, sent out by Prometheus
+# remote write (nothing has to reach in). See "Monitoring" in the README.
+monitoring_enabled: false
+monitoring_remote_write_url: ""        # for example https://prometheus.example.com/api/v1/write
+monitoring_remote_write_username: ""   # HTTP Basic; the password comes from the environment, once
+# the name of this midPoint on dashboards and in alerts, and free labels such as env or country
+monitoring_instance: "{{ inventory_hostname }}"
+monitoring_labels: {}
+monitoring_scrape_interval: 1m
+midpoint_exporter_username: exporter
+midpoint_exporter_version: "0.2.1"
+node_exporter_version: "1.13.1"
+prometheus_version: "3.17.0"
+
+monitoring_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}"
+monitoring_download_dir: /opt/monitoring-dist
+monitoring_midpoint_url: "http://127.0.0.1:{{ midpoint_http_port }}/midpoint"
+monitoring_node_exporter_port: 9100
+monitoring_midpoint_exporter_port: 9740
+monitoring_agent_port: 9095
+monitoring_exporter_archive: "midpoint-exporter-{{ midpoint_exporter_version }}.linux-{{ monitoring_arch }}"
+# every release publishes sha256sums.txt next to its archives; the download is checked against it
+monitoring_releases:
+  - archive: "node_exporter-{{ node_exporter_version }}.linux-{{ monitoring_arch }}"
+    url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}"
+    binaries: [node_exporter]
+    service: node_exporter
+  - archive: "{{ monitoring_exporter_archive }}"
+    url: "https://github.com/lukas-pastva/midpoint-exporter/releases/download/v{{ midpoint_exporter_version }}"
+    binaries: [midpoint-exporter]
+    service: midpoint-exporter
+  - archive: "prometheus-{{ prometheus_version }}.linux-{{ monitoring_arch }}"
+    url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}"
+    binaries: [prometheus, promtool]
+    service: prometheus-agent
+
 # Storage: one volume group on the extra disk, a file system each for what grows.
 # The sizes are small on purpose (it is a test server) and leave room in the group to grow them.
 storage_vg: vg0

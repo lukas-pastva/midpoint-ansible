@@ -25,4 +25,11 @@ ssh_from = ["203.0.113.10/32"]
 #   midpoint_mem_init = "768m"
 #   midpoint_mem_max  = "1536m"
 #   midpoint_proxy_enabled = "true"   # nginx with TLS on 8443 in front of midPoint
+#
+#   # metrics of midPoint and of the server, pushed to a Prometheus remote write receiver
+#   monitoring_enabled               = true
+#   monitoring_remote_write_url      = "https://prometheus.example.com/api/v1/write"
+#   monitoring_remote_write_username = "midpoint-vm"
+#   monitoring_instance              = "midpoint.example.com"
+#   monitoring_labels                = { env = "test", country = "sk" }
 # }

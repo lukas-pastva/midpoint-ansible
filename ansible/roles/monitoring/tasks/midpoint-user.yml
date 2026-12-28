@@ -1,0 +1,131 @@
+---
+# The exporter does not get the administrator. It gets a user of its own with the read-only role
+# that comes with the exporter. The password is made on the server and never leaves it.
+#
+# The role and the user are created through the REST API as "administrator", with the initial
+# password the midpoint role saved. That works on a fresh installation. Once that password has
+# been changed, the playbook cannot create anything any more; it then only checks that the
+# exporter can log in, and says what to do by hand if it cannot.
+- name: Make the password of the midPoint user (once)
+  ansible.builtin.shell: |
+    set -o pipefail
+    umask 027
+    # the default password policy of midPoint wants an upper-case letter, a lower-case one and a digit
+    printf 'Mx7%s' "$(openssl rand -hex 20)" > /etc/midpoint-exporter/midpoint-password
+    chgrp midpoint-exporter /etc/midpoint-exporter/midpoint-password
+  args:
+    executable: /bin/bash
+    creates: /etc/midpoint-exporter/midpoint-password
+
+- name: Read it
+  ansible.builtin.slurp:
+    src: /etc/midpoint-exporter/midpoint-password
+  register: monitoring_exporter_password
+  no_log: true
+
+- name: Can the exporter log in to midPoint already
+  ansible.builtin.uri:
+    url: "{{ monitoring_midpoint_url }}/ws/rest/self"
+    url_username: "{{ midpoint_exporter_username }}"
+    url_password: "{{ monitoring_exporter_password.content | b64decode }}"
+    force_basic_auth: true
+    headers:
+      Accept: application/json
+    status_code: [200, 401]
+  register: monitoring_exporter_login
+  changed_when: false
+  no_log: true
+
+- name: Create the role and the user in midPoint
+  when: monitoring_exporter_login.status != 200
+  block:
+    - name: Is the initial password of the administrator still on the server
+      ansible.builtin.stat:
+        path: /root/midpoint-administrator-initial-password
+      register: monitoring_admin_password_file
+
+    - name: Without it the user has to be created by hand
+      ansible.builtin.assert:
+        that: monitoring_admin_password_file.stat.exists
+        fail_msg: &by_hand >-
+          The user "{{ midpoint_exporter_username }}" cannot log in to midPoint and the playbook
+          cannot create it (it needs the initial password of the administrator, which is gone or
+          changed). In midPoint: import
+          {{ monitoring_download_dir }}/{{ monitoring_exporter_archive }}/role-metrics-exporter.xml,
+          create the user "{{ midpoint_exporter_username }}", assign it the role "Metrics exporter"
+          and give it the password from /etc/midpoint-exporter/midpoint-password. Then run the
+          playbook again.
+
+    - name: Read the initial password of the administrator
+      ansible.builtin.slurp:
+        src: /root/midpoint-administrator-initial-password
+      register: monitoring_admin_password
+      no_log: true
+
+    - name: Read the role that comes with the exporter
+      ansible.builtin.slurp:
+        src: "{{ monitoring_download_dir }}/{{ monitoring_exporter_archive }}/role-metrics-exporter.json"
+      register: monitoring_exporter_role
+
+    - name: Import the role (409 means it is there already)
+      ansible.builtin.uri:
+        url: "{{ monitoring_midpoint_url }}/ws/rest/roles"
+        method: POST
+        url_username: administrator
+        url_password: "{{ monitoring_admin_password.content | b64decode | trim }}"
+        force_basic_auth: true
+        body: "{{ monitoring_exporter_role.content | b64decode | from_json }}"
+        body_format: json
+        status_code: [201, 401, 409]
+      register: monitoring_role_import
+      changed_when: monitoring_role_import.status == 201
+      no_log: true
+
+    - name: The administrator's password must still be the initial one
+      ansible.builtin.assert:
+        that: monitoring_role_import.status != 401
+        fail_msg: *by_hand
+
+    - name: Create the user with that role
+      ansible.builtin.uri:
+        url: "{{ monitoring_midpoint_url }}/ws/rest/users"
+        method: POST
+        url_username: administrator
+        url_password: "{{ monitoring_admin_password.content | b64decode | trim }}"
+        force_basic_auth: true
+        body:
+          user:
+            name: "{{ midpoint_exporter_username }}"
+            fullName: Metrics exporter
+            description: Read-only user of midpoint-exporter, created by the playbook.
+            assignment:
+              - targetRef:
+                  oid: "{{ (monitoring_exporter_role.content | b64decode | from_json).role.oid }}"
+                  type: RoleType
+            credentials:
+              password:
+                value:
+                  clearValue: "{{ monitoring_exporter_password.content | b64decode }}"
+        body_format: json
+        status_code: [201, 409]
+      register: monitoring_user_create
+      changed_when: monitoring_user_create.status == 201
+      no_log: true
+
+    - name: Now the exporter must be able to log in
+      ansible.builtin.uri:
+        url: "{{ monitoring_midpoint_url }}/ws/rest/self"
+        url_username: "{{ midpoint_exporter_username }}"
+        url_password: "{{ monitoring_exporter_password.content | b64decode }}"
+        force_basic_auth: true
+        headers:
+          Accept: application/json
+        status_code: [200, 401]
+      register: monitoring_exporter_login_after
+      changed_when: false
+      no_log: true
+
+    - name: If it cannot, the user exists with another password
+      ansible.builtin.assert:
+        that: monitoring_exporter_login_after.status == 200
+        fail_msg: *by_hand

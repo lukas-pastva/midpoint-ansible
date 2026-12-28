@@ -11,6 +11,8 @@
     - midpoint
     - role: proxy
       when: midpoint_proxy_enabled | bool
+    - role: monitoring
+      when: monitoring_enabled | bool
 
   post_tasks:
     - name: Collect the state an operator checks first

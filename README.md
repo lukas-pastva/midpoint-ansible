@@ -20,6 +20,7 @@ automated against it.
 | Storage | one LVM volume group (`vg0`) on a separate disk: 3 GB for the midPoint home, 5 GB for PostgreSQL, the rest left free so that a file system can be grown |
 | Network | only SSH is reachable, and only from the networks you name; midPoint through an SSH tunnel |
 | Optional | a TLS proxy on port 8443 for one named caller, for example a reverse proxy or an ingress somewhere else (see *Behind a reverse proxy*) |
+| Optional | monitoring: metrics of midPoint and of the server, pushed to a Prometheus elsewhere (see *Monitoring*) |
 
 ```text
 /dev/sda1                  /                    operating system, /opt/midpoint (the software)
@@ -31,11 +32,12 @@ automated against it.
 
 ```text
 infra/      OpenTofu for Hetzner Cloud: server, data volume, firewall; writes ansible/inventory.yml
-ansible/    site.yml and four roles
+ansible/    site.yml and five roles
   roles/storage       volume group, logical volumes, XFS, mounts
   roles/postgresql    PostgreSQL server
   roles/midpoint      Java, the distribution, database and schema, config.xml, systemd unit
   roles/proxy         optional: nginx with TLS in front of midPoint (off by default)
+  roles/monitoring    optional: node_exporter, midpoint-exporter and a Prometheus agent (off by default)
 ```
 
 The two halves are independent. Any RHEL-family 9 or 10 server with one empty extra disk will do
@@ -115,6 +117,52 @@ Two things cost time here and are worth knowing:
   for example), that request fails and the Ingress answers 500. Point `auth-url` at the
   authentication service inside the cluster over HTTP instead.
 
+## Monitoring
+
+Everything on this server runs directly under systemd, without containers, and so does its
+monitoring. The role installs three small services that listen on the loopback only:
+
+| Service | What it does |
+|---|---|
+| `node_exporter` | metrics of the server, above all the file systems of the midPoint home and of the database |
+| `midpoint-exporter` | metrics of midPoint, read over its REST API and actuator ([midpoint-exporter](https://github.com/lukas-pastva/midpoint-exporter)) |
+| `prometheus-agent` | Prometheus in agent mode: scrapes the two and sends the samples out by remote write |
+
+Nothing has to reach in: the server opens connections to the receiver, which is any Prometheus
+remote write endpoint (Prometheus with the remote write receiver switched on, Mimir,
+VictoriaMetrics, Thanos). The binaries come from the releases of their projects and are checked
+against the checksums published with them.
+
+```hcl
+# infra/terraform.tfvars
+ansible_vars = {
+  monitoring_enabled               = true
+  monitoring_remote_write_url      = "https://prometheus.example.com/api/v1/write"
+  monitoring_remote_write_username = "midpoint-vm"
+  monitoring_instance              = "midpoint.example.com"     # the name on dashboards and in alerts
+  monitoring_labels                = { env = "test", country = "sk" }
+}
+```
+
+```bash
+# the password of the receiver travels in the environment, once; later runs need nothing
+MONITORING_REMOTE_WRITE_PASSWORD='...' ansible-playbook site.yml
+```
+
+The series of midPoint arrive as `job="midpoint"` and those of the server as
+`job="midpoint-host"`, both with the same `instance` and labels. That is what the dashboards and
+alert rules in
+[midpoint-grafana-dashboards](https://github.com/lukas-pastva/midpoint-grafana-dashboards) expect:
+this midPoint shows up next to the others, the *Server* dashboard shows its file systems, and
+the alerts `MidpointHostDiskUsageHigh` (80 % full), `MidpointHostDiskAlmostFull` (90 %) and
+`MidpointHostDiskFullWithinDay` watch them.
+
+The exporter does not get the administrator. The role creates a user `exporter` in midPoint with
+the read-only role that comes with the exporter, through the REST API, with the initial password
+of `administrator`. That works on a fresh installation. Once that password has been changed the
+playbook cannot create the user any more; if it then finds that the exporter cannot log in, it
+stops and says what to do by hand.
+
 ## Passwords
 
 Nothing secret is in this repository, and the playbook keeps secrets on the server.
@@ -128,6 +176,11 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
   to its log once. The playbook copies it to `/root/midpoint-administrator-initial-password`
   (readable by root only), because the log is rotated away after a few days. Change it after the
   first login.
+- **Password of the user `exporter`** (monitoring): generated on the server, in
+  `/etc/midpoint-exporter/midpoint-password`, readable by the exporter only. Never leaves the server.
+- **Password of the remote write receiver** (monitoring): given in the environment of one run of
+  the playbook, kept on the server in `/etc/prometheus-agent/remote-write-password`, readable
+  by the agent only. You may also put it there yourself.
 - **Keystore password**: the distribution's default. Change it before you store anything that
   matters in this midPoint.
 
@@ -177,10 +230,15 @@ midPoint 4.11.2 with a 1536 MB heap.
 | Behind an ingress | ingress-nginx 1.15 in a Kubernetes cluster elsewhere, with the certificate verified and a Google sign-in in front: the login page of midPoint loads in a browser, with its styles and scripts |
 | Reboot of the server | file systems mounted, PostgreSQL and then midPoint started by themselves, midPoint up again in about a minute and a half |
 | Memory on the 4 GB server | midPoint about 1.5 GB, 1.5 GB still available |
+| Monitoring role, first run | node_exporter 1.13.1, midpoint-exporter 0.2.1 and Prometheus 3.17.0 as an agent installed; role and user `exporter` created in midPoint; all six collectors of the exporter read midPoint; the receiver (Prometheus behind an ingress with HTTP Basic) accepted the samples, none refused; a second run changes nothing |
+| What arrives | about 150 series of midPoint and 680 of the server, under one `instance`; the three services together take about 140 MB of memory |
+| Disk alert, for real | the 3 GB file system of the midPoint home filled to 87 %: `MidpointHostDiskUsageHigh` fired after its 10 minutes and was delivered by e-mail; filled to 93 %: `MidpointHostDiskAlmostFull` fired after its 5 minutes; files removed: both resolved. midPoint stayed up, no error in its log |
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
-the default 2 GB heap on a larger server, other clouds, and a login and work in midPoint
-through the ingress (only the login page was loaded that way). The image used has SELinux in
+the default 2 GB heap on a larger server, other clouds, a login and work in midPoint
+through the ingress (only the login page was loaded that way), the monitoring role on arm64, and
+its path for a midPoint whose administrator password has already been changed (it then stops and
+says what to do by hand). The image used has SELinux in
 permissive mode, so neither the labelling step nor the SELinux switch for nginx has been proven
 under enforcing.
 

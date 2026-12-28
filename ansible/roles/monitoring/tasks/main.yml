@@ -1,0 +1,195 @@
+---
+# Monitoring of one midPoint on a plain server. Three small services, all under systemd and all
+# listening on the loopback only:
+#
+#   node_exporter       metrics of the server (the file systems a runbook cares about)
+#   midpoint-exporter   metrics of midPoint, read over its REST API and actuator
+#   prometheus-agent    Prometheus in agent mode: scrapes the two and sends the samples out by
+#                       remote write, so nothing has to reach in
+- name: The address of the receiver is required
+  ansible.builtin.assert:
+    that: monitoring_remote_write_url | length > 0
+    fail_msg: "monitoring_enabled is on, but monitoring_remote_write_url is empty."
+
+- name: Tools to unpack the releases and to make a password
+  ansible.builtin.dnf:
+    name:
+      - tar
+      - gzip
+      - openssl
+    state: present
+
+- name: Directory for the downloaded releases
+  ansible.builtin.file:
+    path: "{{ monitoring_download_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Users the services run as
+  ansible.builtin.user:
+    name: "{{ item }}"
+    system: true
+    create_home: false
+    shell: /sbin/nologin
+  loop:
+    - node_exporter
+    - midpoint-exporter
+    - prometheus
+
+- name: Download, check and install the binaries
+  ansible.builtin.include_tasks: release.yml
+  loop: "{{ monitoring_releases }}"
+  loop_control:
+    loop_var: release
+    label: "{{ release.archive }}"
+
+# --- the server ---------------------------------------------------------------------------------
+- name: Unit of node_exporter
+  ansible.builtin.template:
+    src: node_exporter.service.j2
+    dest: /etc/systemd/system/node_exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart node_exporter
+
+# --- midPoint -----------------------------------------------------------------------------------
+- name: Directory for the settings of the midPoint exporter
+  ansible.builtin.file:
+    path: /etc/midpoint-exporter
+    state: directory
+    owner: root
+    group: midpoint-exporter
+    mode: "0750"
+
+- name: A user in midPoint for the exporter
+  ansible.builtin.import_tasks: midpoint-user.yml
+
+- name: Settings of the midPoint exporter (no secrets in here)
+  ansible.builtin.template:
+    src: midpoint-exporter.env.j2
+    dest: /etc/midpoint-exporter/midpoint-exporter.env
+    owner: root
+    group: midpoint-exporter
+    mode: "0640"
+  notify: Restart midpoint-exporter
+
+# The unit comes with the release of the exporter, hardening included.
+- name: Unit of the midPoint exporter
+  ansible.builtin.copy:
+    src: "{{ monitoring_download_dir }}/{{ monitoring_exporter_archive }}/midpoint-exporter.service"
+    dest: /etc/systemd/system/midpoint-exporter.service
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart midpoint-exporter
+
+# --- the agent ----------------------------------------------------------------------------------
+- name: Directories of the agent
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: prometheus
+    mode: "0750"
+  loop:
+    - { path: /etc/prometheus-agent, owner: root }
+    - { path: /var/lib/prometheus-agent, owner: prometheus }
+
+# The password of the receiver is in no file of this repository. Give it in the environment of
+# the run that installs or changes it (MONITORING_REMOTE_WRITE_PASSWORD=... ansible-playbook ...);
+# it is kept on the server in a file that only the agent reads, and later runs need nothing.
+- name: Password for the receiver, when this run carries one
+  ansible.builtin.copy:
+    content: "{{ lookup('ansible.builtin.env', 'MONITORING_REMOTE_WRITE_PASSWORD') }}"
+    dest: /etc/prometheus-agent/remote-write-password
+    owner: root
+    group: prometheus
+    mode: "0640"
+  when: lookup('ansible.builtin.env', 'MONITORING_REMOTE_WRITE_PASSWORD') | length > 0
+  no_log: true
+  notify: Restart prometheus-agent
+
+- name: Is the password for the receiver on the server
+  ansible.builtin.stat:
+    path: /etc/prometheus-agent/remote-write-password
+  register: monitoring_password_file
+
+# also for a password somebody put there by hand
+- name: Only the agent reads the password for the receiver
+  ansible.builtin.file:
+    path: /etc/prometheus-agent/remote-write-password
+    owner: root
+    group: prometheus
+    mode: "0640"
+  when: monitoring_password_file.stat.exists
+
+- name: Without it the receiver would refuse everything
+  ansible.builtin.assert:
+    that: monitoring_password_file.stat.exists
+    fail_msg: >-
+      monitoring_remote_write_username is set, but the server has no password for the receiver yet.
+      Run the playbook once with MONITORING_REMOTE_WRITE_PASSWORD in the environment, or put the
+      password into /etc/prometheus-agent/remote-write-password on the server yourself.
+  when: monitoring_remote_write_username | length > 0
+
+- name: Configuration of the agent
+  ansible.builtin.template:
+    src: prometheus-agent.yml.j2
+    dest: /etc/prometheus-agent/prometheus.yml
+    owner: root
+    group: prometheus
+    mode: "0640"
+    validate: /usr/local/bin/promtool check config --agent %s
+  notify: Restart prometheus-agent
+
+- name: Unit of the agent
+  ansible.builtin.template:
+    src: prometheus-agent.service.j2
+    dest: /etc/systemd/system/prometheus-agent.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart prometheus-agent
+
+- name: Apply what changed before the services are checked
+  ansible.builtin.meta: flush_handlers
+
+- name: Run the three services now and after a reboot
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop:
+    - node_exporter
+    - midpoint-exporter
+    - prometheus-agent
+
+# The proof that the whole way works: the receiver has just accepted samples. The agent keeps the
+# time of the newest sample the receiver took; refused ones do not move it.
+- name: Wait until the receiver accepts samples from this server
+  ansible.builtin.shell: |
+    set -o pipefail
+    curl -s http://127.0.0.1:{{ monitoring_agent_port }}/metrics | awk -v now="$(date +%s)" '
+      /^prometheus_remote_storage_queue_highest_sent_timestamp_seconds/ { if ($NF > last) last = $NF }
+      /^prometheus_remote_storage_samples_failed_total/                 { failed += $NF }
+      END {
+        if (last > 0) printf "newest accepted sample is %d s old, refused so far: %d\n", now - last, failed
+        else          printf "nothing accepted yet, refused so far: %d\n", failed
+        exit !(last > 0 && now - last < 180)
+      }'
+  args:
+    executable: /bin/bash
+  register: monitoring_sent
+  changed_when: false
+  retries: 18
+  delay: 10
+  until: monitoring_sent.rc == 0
+
+- name: Show it
+  ansible.builtin.debug:
+    msg: "{{ monitoring_sent.stdout }}"

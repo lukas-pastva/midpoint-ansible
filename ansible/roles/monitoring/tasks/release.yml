@@ -1,0 +1,34 @@
+---
+# One release archive: download it, check it against the checksums published with it, unpack it
+# next to the archive and copy the binaries out. The directory carries the version, so a new
+# version is a new download and the copy replaces the binary.
+- name: Download and check the archive of {{ release.archive }}
+  ansible.builtin.get_url:
+    url: "{{ release.url }}/{{ release.archive }}.tar.gz"
+    dest: "{{ monitoring_download_dir }}/{{ release.archive }}.tar.gz"
+    checksum: "sha256:{{ release.url }}/sha256sums.txt"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Unpack the archive of {{ release.archive }}
+  ansible.builtin.unarchive:
+    src: "{{ monitoring_download_dir }}/{{ release.archive }}.tar.gz"
+    dest: "{{ monitoring_download_dir }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "{{ monitoring_download_dir }}/{{ release.archive }}/{{ release.binaries[0] }}"
+
+- name: Install the binaries of {{ release.archive }}
+  ansible.builtin.copy:
+    src: "{{ monitoring_download_dir }}/{{ release.archive }}/{{ binary }}"
+    dest: "/usr/local/bin/{{ binary }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  loop: "{{ release.binaries }}"
+  loop_control:
+    loop_var: binary
+  notify: "Restart {{ release.service }}"

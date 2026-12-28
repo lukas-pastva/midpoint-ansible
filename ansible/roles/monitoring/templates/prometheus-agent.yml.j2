@@ -1,0 +1,27 @@
+# {{ ansible_managed }}
+# Prometheus in agent mode: it keeps no data, it scrapes and forwards.
+global:
+  scrape_interval: {{ monitoring_scrape_interval }}
+
+{% set labels = {'instance': monitoring_instance} | combine(monitoring_labels) %}
+scrape_configs:
+  # midPoint. The same job and labels as for every other midPoint the dashboards show.
+  - job_name: midpoint
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_midpoint_exporter_port }}"]
+        labels: {{ labels | to_json }}
+
+  # The server under it, under the same instance name, so that a dashboard or an alert can put
+  # the two side by side.
+  - job_name: midpoint-host
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_node_exporter_port }}"]
+        labels: {{ labels | to_json }}
+
+remote_write:
+  - url: {{ monitoring_remote_write_url | to_json }}
+{% if monitoring_remote_write_username | length > 0 %}
+    basic_auth:
+      username: {{ monitoring_remote_write_username | to_json }}
+      password_file: /etc/prometheus-agent/remote-write-password
+{% endif %}

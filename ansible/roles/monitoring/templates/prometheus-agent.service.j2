@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Prometheus agent (scrapes the local exporters and sends the samples out)
+Documentation=https://prometheus.io/docs/prometheus/latest/prometheus_agent/
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=prometheus
+Group=prometheus
+ExecStart=/usr/local/bin/prometheus --agent \
+    --config.file=/etc/prometheus-agent/prometheus.yml \
+    --storage.agent.path=/var/lib/prometheus-agent \
+    --web.listen-address=127.0.0.1:{{ monitoring_agent_port }}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10s
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/prometheus-agent
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

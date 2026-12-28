@@ -1,0 +1,172 @@
+---
+# midPoint from the binary distribution, as the installation guide describes it:
+# https://docs.evolveum.com/midpoint/install/bare-installation/distribution/
+
+- name: Java and the tools to unpack the distribution
+  ansible.builtin.dnf:
+    name:
+      - "java-{{ midpoint_java_version }}-openjdk-headless"
+      - tar
+      - gzip
+    state: present
+
+- name: Group midPoint runs as
+  ansible.builtin.group:
+    name: "{{ midpoint_user }}"
+    system: true
+
+- name: User midPoint runs as
+  ansible.builtin.user:
+    name: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    system: true
+    home: "{{ midpoint_install_dir }}"
+    create_home: false
+    shell: /sbin/nologin
+
+- name: Installation directory
+  ansible.builtin.file:
+    path: "{{ midpoint_install_dir }}"
+    state: directory
+    owner: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    mode: "0755"
+
+# the home directory is a mount point here, created by the storage role
+- name: Home directory belongs to midPoint
+  ansible.builtin.file:
+    path: "{{ midpoint_home }}"
+    state: directory
+    owner: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    mode: "0750"
+
+- name: Download the distribution
+  ansible.builtin.get_url:
+    url: "{{ midpoint_dist_url }}"
+    dest: "/opt/midpoint-{{ midpoint_version }}-dist.tar.gz"
+    mode: "0644"
+
+- name: Unpack it
+  ansible.builtin.unarchive:
+    src: "/opt/midpoint-{{ midpoint_version }}-dist.tar.gz"
+    dest: "{{ midpoint_install_dir }}"
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+    owner: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    creates: "{{ midpoint_install_dir }}/lib/midpoint.jar"
+
+# The password never leaves the server: it is made here, the database role gets it here,
+# and midPoint reads it from the file (jdbcPassword_FILE in config.xml).
+# No trailing newline: midPoint uses the content of the file as it is.
+- name: Generate the database password on the server (once)
+  ansible.builtin.shell: |
+    umask 077
+    printf '%s' "$(openssl rand -hex 24)" > {{ midpoint_db_password_file }}
+  args:
+    creates: "{{ midpoint_db_password_file }}"
+
+- name: Only midPoint reads the database password
+  ansible.builtin.file:
+    path: "{{ midpoint_db_password_file }}"
+    owner: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    mode: "0400"
+
+- name: Database, role and schema
+  ansible.builtin.import_tasks: database.yml
+
+- name: Configuration (config.xml)
+  ansible.builtin.template:
+    src: config.xml.j2
+    dest: "{{ midpoint_home }}/config.xml"
+    owner: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    mode: "0640"
+  notify: Restart midPoint
+
+# The start script of the distribution knows which Java options this version needs, so the
+# unit comes from it ("midpoint.sh generate") and is not a copy that would age in this repository.
+- name: Let the start script of the distribution write the systemd unit
+  ansible.builtin.command: >-
+    runuser -u {{ midpoint_user }} -- {{ midpoint_install_dir }}/bin/midpoint.sh generate
+  args:
+    chdir: "{{ midpoint_install_dir }}"
+  environment:
+    JAVA_HOME: "{{ midpoint_java_home }}"
+    MIDPOINT_HOME: "{{ midpoint_home }}"
+    MP_MEM_INIT: "{{ midpoint_mem_init }}"
+    MP_MEM_MAX: "{{ midpoint_mem_max }}"
+  register: midpoint_unit
+  changed_when: false
+  failed_when: "midpoint_unit.rc != 0 or 'ExecStart=' not in midpoint_unit.stdout"
+
+- name: Systemd unit
+  ansible.builtin.copy:
+    content: "{{ midpoint_unit.stdout }}\n"
+    dest: /etc/systemd/system/midpoint.service
+    mode: "0644"
+  notify: Restart midPoint
+
+- name: Directory for local additions to the unit
+  ansible.builtin.file:
+    path: /etc/systemd/system/midpoint.service.d
+    state: directory
+    mode: "0755"
+
+- name: Local additions to the unit (order after the database, time to stop)
+  ansible.builtin.template:
+    src: midpoint-local.conf.j2
+    dest: /etc/systemd/system/midpoint.service.d/10-local.conf
+    mode: "0644"
+  notify: Restart midPoint
+
+- name: Apply changed configuration before waiting for midPoint
+  ansible.builtin.meta: flush_handlers
+
+- name: Run midPoint now and after a reboot
+  ansible.builtin.systemd_service:
+    name: midpoint
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait until midPoint answers (the first start imports the initial objects and takes minutes)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health"
+    return_content: true
+  register: midpoint_health
+  until: midpoint_health.status == 200 and (midpoint_health.json.status | default('')) == 'UP'
+  retries: 60
+  delay: 10
+
+# On the first start midPoint invents a password for "administrator" and writes it to its log
+# once. The log is rotated away after a few days, so keep a copy that only root can read.
+# Change the password after the first login; the copy is then only history.
+- name: Keep the generated administrator password where only root can read it
+  ansible.builtin.shell: |
+    set -o pipefail
+    umask 077
+    line="$(grep -h -m1 'Administrator initial password' {{ midpoint_home }}/log/midpoint*.log | head -n 1)" || true
+    password="$(printf '%s' "$line" | sed -E 's/.*Administrator initial password[^"]*"(.*)"[^"]*$/\1/')"
+    if [ -n "$line" ] && [ -n "$password" ]; then
+      printf '%s\n' "$password" > /root/midpoint-administrator-initial-password
+      echo saved
+    else
+      echo "not found"
+    fi
+  args:
+    executable: /bin/bash
+    creates: /root/midpoint-administrator-initial-password
+  register: midpoint_initial_password
+  changed_when: "'saved' in midpoint_initial_password.stdout"
+  no_log: true
+
+- name: Say where the administrator password is
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'The first password of "administrator" is in /root/midpoint-administrator-initial-password on the server.'
+         if (midpoint_initial_password.stdout | default('')) != 'not found'
+         else 'No generated administrator password was found in the log; it was set some other way.' }}

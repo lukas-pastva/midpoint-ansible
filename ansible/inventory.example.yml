@@ -1,0 +1,9 @@
+# `tofu apply` in ../infra writes inventory.yml for you. Without it, copy this file to
+# inventory.yml and fill it in: any RHEL-family 9 or 10 server with one empty extra disk will do.
+midpoint:
+  hosts:
+    midpoint-vm:
+      ansible_host: 203.0.113.30
+      ansible_user: root
+      # the empty disk that gets the LVM volume group
+      midpoint_data_device: /dev/sdb

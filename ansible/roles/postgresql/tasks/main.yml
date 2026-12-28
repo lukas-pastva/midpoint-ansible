@@ -1,0 +1,57 @@
+---
+# PostgreSQL from the PostgreSQL project's own packages: service postgresql-<version>,
+# data in /var/lib/pgsql/<version>/data. It listens on localhost only (the default), which is
+# all a midPoint on the same server needs.
+
+# On RHEL 8 and 9 the distribution's own "postgresql" module hides the project's packages.
+# This is the file `dnf module disable postgresql` writes.
+- name: Switch off the distribution's PostgreSQL module
+  ansible.builtin.copy:
+    dest: /etc/dnf/modules.d/postgresql.module
+    mode: "0644"
+    content: |
+      [postgresql]
+      name=postgresql
+      stream=
+      profiles=
+      state=disabled
+  when: ansible_facts.distribution_major_version | int < 10
+
+- name: Repository of the PostgreSQL project
+  ansible.builtin.dnf:
+    name: >-
+      https://download.postgresql.org/pub/repos/yum/reporpms/EL-{{
+      ansible_facts.distribution_major_version }}-{{ ansible_facts.architecture }}/pgdg-redhat-repo-latest.noarch.rpm
+    # the package that brings the signing keys cannot itself be checked with them
+    disable_gpg_check: true
+    state: present
+
+- name: PostgreSQL server, the extensions midPoint uses, and the locale of the database
+  ansible.builtin.dnf:
+    name:
+      - "postgresql{{ postgresql_version }}-server"
+      - "postgresql{{ postgresql_version }}-contrib"
+      - glibc-langpack-en
+    state: present
+
+# /var/lib/pgsql is a mount point here, created before the package was installed
+- name: PostgreSQL owns its file system
+  ansible.builtin.file:
+    path: /var/lib/pgsql
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Create the database cluster
+  ansible.builtin.command: "{{ postgresql_bin }}/postgresql-{{ postgresql_version }}-setup initdb"
+  environment:
+    PGSETUP_INITDB_OPTIONS: "--locale={{ postgresql_locale }} --encoding=UTF8"
+  args:
+    creates: "{{ postgresql_data }}/PG_VERSION"
+
+- name: PostgreSQL runs now and after a reboot
+  ansible.builtin.systemd_service:
+    name: "{{ postgresql_service }}"
+    enabled: true
+    state: started

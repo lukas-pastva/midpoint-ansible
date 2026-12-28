@@ -1,0 +1,33 @@
+---
+# midPoint
+midpoint_version: "4.11.2"
+midpoint_dist_url: "https://download.evolveum.com/midpoint/{{ midpoint_version }}/midpoint-{{ midpoint_version }}-dist.tar.gz"
+midpoint_install_dir: /opt/midpoint
+midpoint_home: "{{ midpoint_install_dir }}/var"
+midpoint_user: midpoint
+midpoint_http_port: 8080
+# 4.11 supports Java 21 and recommends 25; 4.10 and older need 21 or 17
+midpoint_java_version: 21
+midpoint_java_home: "/usr/lib/jvm/jre-{{ midpoint_java_version }}-openjdk"
+# the distribution's own defaults are 2048M and 4096M
+midpoint_mem_init: 1g
+midpoint_mem_max: 2g
+
+# PostgreSQL (packages of the PostgreSQL project, as the midPoint documentation suggests)
+postgresql_version: 16
+postgresql_service: "postgresql-{{ postgresql_version }}"
+postgresql_bin: "/usr/pgsql-{{ postgresql_version }}/bin"
+postgresql_data: "/var/lib/pgsql/{{ postgresql_version }}/data"
+postgresql_locale: en_US.UTF-8
+midpoint_db_name: midpoint
+midpoint_db_user: midpoint
+# generated on the server on the first run; midPoint reads it from this file
+midpoint_db_password_file: "{{ midpoint_home }}/db-password"
+
+# Storage: one volume group on the extra disk, a file system each for what grows.
+# The sizes are small on purpose (it is a test server) and leave room in the group to grow them.
+storage_vg: vg0
+storage_device: "{{ midpoint_data_device }}"
+storage_volumes:
+  - { lv: midpoint, size: 3g, mount: "{{ midpoint_home }}" }
+  - { lv: pgsql, size: 5g, mount: /var/lib/pgsql }

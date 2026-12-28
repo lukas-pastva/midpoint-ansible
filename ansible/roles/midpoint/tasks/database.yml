@@ -1,0 +1,87 @@
+---
+# The native PostgreSQL repository, set up as the documentation describes for a role that is
+# not a superuser:
+# https://docs.evolveum.com/midpoint/reference/repository/native-postgresql/usage/
+#
+# Plain psql on purpose: these are the commands of the documentation, an operator can read
+# and repeat them, and nothing has to be installed on the server for Ansible's sake.
+
+# pg_hba.conf is read top down and the first match wins, so the lines go to the top.
+- name: Let midPoint log in to its database with a password over the loopback
+  ansible.builtin.blockinfile:
+    path: "{{ postgresql_data }}/pg_hba.conf"
+    insertbefore: BOF
+    marker: "# {mark} midPoint (managed by Ansible)"
+    block: |
+      host    {{ midpoint_db_name }}    {{ midpoint_db_user }}    127.0.0.1/32    scram-sha-256
+      host    {{ midpoint_db_name }}    {{ midpoint_db_user }}    ::1/128         scram-sha-256
+  register: midpoint_pg_hba
+
+# Not a handler: the schema is loaded over this very connection a few tasks below.
+- name: Reload PostgreSQL after the change of pg_hba.conf # noqa: no-handler
+  ansible.builtin.systemd_service:
+    name: "{{ postgresql_service }}"
+    state: reloaded
+  when: midpoint_pg_hba is changed
+
+# The password goes to psql through a pipe, so it is neither on a command line nor in a log.
+- name: Database role (not a superuser)
+  ansible.builtin.shell: |
+    set -o pipefail
+    if [ "$(runuser -u postgres -- psql -Atc "SELECT 1 FROM pg_roles WHERE rolname = '{{ midpoint_db_user }}'")" = "1" ]; then
+      echo exists
+      exit 0
+    fi
+    printf "CREATE USER {{ midpoint_db_user }} WITH PASSWORD '%s' LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;\n" \
+      "$(cat {{ midpoint_db_password_file }})" \
+      | runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -f -
+    echo created
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  register: midpoint_db_role
+  changed_when: "'created' in midpoint_db_role.stdout"
+
+- name: Database
+  ansible.builtin.shell: |
+    set -o pipefail
+    if [ "$(runuser -u postgres -- psql -Atc "SELECT 1 FROM pg_database WHERE datname = '{{ midpoint_db_name }}'")" = "1" ]; then
+      echo exists
+      exit 0
+    fi
+    runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 <<'SQL'
+    CREATE DATABASE {{ midpoint_db_name }} WITH OWNER = {{ midpoint_db_user }} ENCODING = 'UTF8' TEMPLATE = template0
+        LC_COLLATE = '{{ postgresql_locale }}' LC_CTYPE = '{{ postgresql_locale }}' CONNECTION LIMIT = -1;
+    SQL
+    echo created
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  register: midpoint_db
+  changed_when: "'created' in midpoint_db.stdout"
+
+# Repository, audit and scheduler tables, from the SQL files of this very distribution and
+# run as the midPoint role, so that the tables land in its own schema and belong to it.
+- name: Schema of the repository, the audit and the scheduler
+  ansible.builtin.shell: |
+    set -o pipefail
+    tables="$(runuser -u postgres -- psql -d {{ midpoint_db_name }} -Atc \
+      "SELECT count(*) FROM pg_tables WHERE tablename IN ('m_user', 'ma_audit_event', 'qrtz_triggers')")"
+    if [ "$tables" = "3" ]; then
+      echo exists
+      exit 0
+    fi
+    if [ "$tables" != "0" ]; then
+      echo "the schema is there only in part ($tables of 3 marker tables): look at it by hand" >&2
+      exit 1
+    fi
+    cd {{ midpoint_install_dir }}/doc/config/sql/native
+    PGPASSWORD="$(cat {{ midpoint_db_password_file }})" \
+      psql -h 127.0.0.1 -U {{ midpoint_db_user }} -d {{ midpoint_db_name }} \
+      -q -v ON_ERROR_STOP=1 -f postgres.sql -f postgres-audit.sql -f postgres-quartz.sql
+    echo created
+  args:
+    executable: /bin/bash
+    chdir: /tmp
+  register: midpoint_db_schema
+  changed_when: "'created' in midpoint_db_schema.stdout"

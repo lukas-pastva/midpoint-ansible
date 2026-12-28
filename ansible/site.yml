@@ -1,0 +1,33 @@
+---
+# One midPoint node with its PostgreSQL on the same server, laid out the way an operations
+# runbook expects to find it: midPoint in /opt/midpoint, its home (logs) and the database on
+# file systems of their own, both services under systemd.
+- name: Install midPoint with a native PostgreSQL repository on one server
+  hosts: midpoint
+  become: true
+  roles:
+    - storage
+    - postgresql
+    - midpoint
+
+  post_tasks:
+    - name: Collect the state an operator checks first
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "--- file systems"
+        df -h --output=source,size,used,avail,pcent,target {{ storage_volumes | map(attribute='mount') | join(' ') }}
+        echo "--- services"
+        systemctl is-active midpoint {{ postgresql_service }} | paste -sd' '
+        echo "--- midPoint health"
+        curl -s http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health
+        echo
+        echo "--- free in the volume group"
+        vgs --noheadings -o vg_name,vg_size,vg_free {{ storage_vg }}
+      args:
+        executable: /bin/bash
+      register: state
+      changed_when: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ state.stdout_lines }}"

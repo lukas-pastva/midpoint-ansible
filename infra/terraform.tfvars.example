@@ -1,0 +1,18 @@
+# Copy to terraform.tfvars (not committed) and fill in.
+
+# an SSH key that already exists in the Hetzner Cloud project
+ssh_key_name = "my-key"
+
+# the private half, on the machine that runs Ansible (optional)
+# ssh_private_key_file = "~/.ssh/my-key"
+
+# who may reach SSH: your own address, and the automation that will run playbooks later
+ssh_from = ["203.0.113.10/32"]
+
+# who may reach midPoint on 8080, for example a reverse proxy; empty = SSH tunnel only
+# midpoint_from = ["203.0.113.20/32"]
+
+# server_type = "cx33"
+# location    = "fsn1"
+# image       = "rocky-10"
+# volume_size = 10

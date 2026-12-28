@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+# Additions to the unit that "midpoint.sh generate" wrote.
+[Unit]
+Wants={{ postgresql_service }}.service
+After={{ postgresql_service }}.service network-online.target
+
+[Service]
+# give midPoint time to finish what it is doing before systemd kills it
+TimeoutStopSec=120s
+Restart=on-failure
+RestartSec=15s

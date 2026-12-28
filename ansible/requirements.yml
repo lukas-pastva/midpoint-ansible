@@ -1,0 +1,4 @@
+# Needed only with a bare ansible-core; the full `ansible` package already brings them.
+collections:
+  - name: community.general
+  - name: ansible.posix

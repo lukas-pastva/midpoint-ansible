@@ -1,0 +1,12 @@
+# OpenTofu / Terraform: state and local settings hold addresses and ids of real machines
+infra/.terraform/
+infra/*.tfstate
+infra/*.tfstate.*
+infra/terraform.tfvars
+infra/.terraform.tfstate.lock.info
+
+# written by `tofu apply`
+ansible/inventory.yml
+
+.venv/
+*.retry

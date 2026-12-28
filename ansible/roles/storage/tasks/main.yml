@@ -1,0 +1,54 @@
+---
+# Logs and database on file systems of their own, so that a runaway log can never stop the
+# database, and with free space left in the volume group, so that growing a file system is
+# always an available way out.
+- name: Tools for LVM and XFS
+  ansible.builtin.dnf:
+    name:
+      - lvm2
+      - xfsprogs
+    state: present
+
+- name: Volume group on the data disk
+  community.general.lvg:
+    vg: "{{ storage_vg }}"
+    pvs: "{{ storage_device }}"
+
+- name: Logical volumes
+  community.general.lvol:
+    vg: "{{ storage_vg }}"
+    lv: "{{ item.lv }}"
+    size: "{{ item.size }}"
+    shrink: false
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.lv }} {{ item.size }}"
+
+- name: File systems
+  community.general.filesystem:
+    fstype: xfs
+    dev: "/dev/{{ storage_vg }}/{{ item.lv }}"
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.lv }}"
+
+- name: Mounted now and after a reboot
+  ansible.posix.mount:
+    path: "{{ item.mount }}"
+    src: "/dev/mapper/{{ storage_vg }}-{{ item.lv }}"
+    fstype: xfs
+    # nofail: a missing data disk must not leave the server unbootable and unreachable
+    opts: defaults,nofail
+    state: mounted
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.mount }}"
+
+# A new file system starts unlabelled; without this SELinux would not let PostgreSQL use it.
+- name: SELinux labels on the new file systems
+  ansible.builtin.command: restorecon -R {{ item.mount }}
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.mount }}"
+  when: ansible_facts.selinux.status | default('disabled') == 'enabled'
+  changed_when: false

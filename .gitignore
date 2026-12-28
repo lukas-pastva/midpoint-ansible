@@ -4,6 +4,9 @@ infra/*.tfstate
 infra/*.tfstate.*
 infra/terraform.tfvars
 infra/.terraform.tfstate.lock.info
+# saved plans can hold the same values as the state
+infra/*.bin
+infra/*.tfplan
 
 # written by `tofu apply`
 ansible/inventory.yml

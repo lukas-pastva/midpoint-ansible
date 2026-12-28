@@ -83,7 +83,8 @@ resource "local_file" "inventory" {
             ansible_user         = "root"
             midpoint_data_device = hcloud_volume.data.linux_device
           },
-          var.ssh_private_key_file == "" ? {} : { ansible_ssh_private_key_file = var.ssh_private_key_file }
+          var.ssh_private_key_file == "" ? {} : { ansible_ssh_private_key_file = var.ssh_private_key_file },
+          var.ansible_vars
         )
       }
     }

@@ -9,10 +9,6 @@ runbook expects to find one, with the things that grow (logs, database) on file 
 own, so that procedures such as "disk space is running out" can be rehearsed on it and later
 automated against it.
 
-> **Status:** written and checked statically (`tofu validate`, `ansible-lint`,
-> `ansible-playbook --syntax-check`). It has **not yet been run against a real server**; this
-> note goes away, and the *Tested* section gets filled in, when it has.
-
 ## What you get
 
 | | |
@@ -70,6 +66,10 @@ ssh root@<address> cat /root/midpoint-administrator-initial-password
 The playbook can be run again at any time; it changes only what differs. It ends by printing what
 an operator looks at first: the file systems, the two services and midPoint's health.
 
+midPoint gets a 2 GB heap by default, which wants a server with 8 GB of memory. On a smaller one
+give it less: variables that belong to one server go to `ansible_vars` in `terraform.tfvars` (see
+the example file) and from there to the inventory.
+
 To remove everything: `tofu destroy` in `infra/`. The data volume goes with it.
 
 ## Passwords
@@ -102,7 +102,10 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
   a superuser; on PostgreSQL 13 and newer it may create the extensions midPoint needs itself.
 - **Small file systems on purpose.** This is a test server meant to be filled up. The sizes are
   in `ansible/group_vars/all.yml`, and the volume group keeps free space to grow them.
-- **Java 21** by default (`midpoint_java_version`). midPoint 4.11 supports 21 and recommends 25.
+- **Java 21** by default (`midpoint_java_version`), because every supported system has it.
+  midPoint 4.11 supports 21 and recommends 25; set 25 where the system offers it.
+- **The home directory is closed to other users** (mode 0750) after the unpacking, not before:
+  the archive carries a `var` directory of its own and would reset the mode.
 
 ## Not covered
 
@@ -111,7 +114,26 @@ does not migrate), more than one midPoint node, tuning of PostgreSQL.
 
 ## Tested
 
-Not yet; see *Status* at the top.
+One run from nothing, on 28 December 2026: Hetzner Cloud `cx23` (2 vCPU, 4 GB) in Helsinki,
+Rocky Linux 10.3, OpenTofu 1.13, ansible-core 2.21, PostgreSQL 16.16, OpenJDK 25.0.5,
+midPoint 4.11.2 with a 1536 MB heap.
+
+| What | Result |
+|---|---|
+| `tofu apply` | server, volume, firewall and inventory in under a minute |
+| First run of the playbook | 38 tasks, none failed, 3 min 50 s; midPoint answered `{"status":"UP"}` about a minute and a half after its first start |
+| Second run | changes nothing |
+| File systems | `/opt/midpoint/var` 3 GB and `/var/lib/pgsql` 5 GB on `vg0`, 2 GB free in the group |
+| Database | 107 tables in the schema `midpoint`, owned by the role `midpoint`, which is not a superuser; extensions `intarray`, `pg_trgm`, `fuzzystrmatch` |
+| midPoint log after the first start | no `ERROR` line |
+| Login | `administrator` with the password the playbook saved, through the REST API on the server |
+| From outside | ports 8080 and 5432 closed, SSH open to the named networks only |
+| Reboot of the server | file systems mounted, PostgreSQL and then midPoint started by themselves, midPoint up again in about a minute and a half |
+| Memory on the 4 GB server | midPoint about 1.5 GB, 1.5 GB still available |
+
+Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
+the default 2 GB heap on a larger server, other clouds. The image used has SELinux in
+permissive mode, so the labelling step has not been proven under enforcing.
 
 ## Licence
 

@@ -16,3 +16,10 @@ ssh_from = ["203.0.113.10/32"]
 # location    = "fsn1"
 # image       = "rocky-10"
 # volume_size = 10
+
+# variables for the playbook that belong to this server only (see ansible/group_vars/all.yml);
+# on a server with 4 GB of memory give midPoint less than the default 2 GB heap
+# ansible_vars = {
+#   midpoint_mem_init = "768m"
+#   midpoint_mem_max  = "1536m"
+# }

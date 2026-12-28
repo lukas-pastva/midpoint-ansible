@@ -32,15 +32,6 @@
     group: "{{ midpoint_user }}"
     mode: "0755"
 
-# the home directory is a mount point here, created by the storage role
-- name: Home directory belongs to midPoint
-  ansible.builtin.file:
-    path: "{{ midpoint_home }}"
-    state: directory
-    owner: "{{ midpoint_user }}"
-    group: "{{ midpoint_user }}"
-    mode: "0750"
-
 - name: Download the distribution
   ansible.builtin.get_url:
     url: "{{ midpoint_dist_url }}"
@@ -57,6 +48,16 @@
     owner: "{{ midpoint_user }}"
     group: "{{ midpoint_user }}"
     creates: "{{ midpoint_install_dir }}/lib/midpoint.jar"
+
+# The home directory is a mount point here, created by the storage role. This comes after the
+# unpacking on purpose: the archive carries a "var" directory of its own and resets the mode.
+- name: Home directory belongs to midPoint and is closed to others
+  ansible.builtin.file:
+    path: "{{ midpoint_home }}"
+    state: directory
+    owner: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    mode: "0750"
 
 # The password never leaves the server: it is made here, the database role gets it here,
 # and midPoint reads it from the file (jdbcPassword_FILE in config.xml).

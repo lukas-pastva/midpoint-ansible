@@ -55,6 +55,12 @@ variable "volume_size" {
   default     = 10
 }
 
+variable "ansible_vars" {
+  description = "Variables for the playbook that belong to this one server, written to the inventory. Example: less memory for midPoint on a small server."
+  type        = map(string)
+  default     = {}
+}
+
 variable "labels" {
   description = "Labels put on every resource."
   type        = map(string)

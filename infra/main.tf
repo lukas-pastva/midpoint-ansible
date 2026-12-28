@@ -3,7 +3,7 @@ data "hcloud_ssh_key" "admin" {
 }
 
 # Only SSH is reachable from outside, and only from the networks named in ssh_from.
-# midPoint (8080) stays closed unless midpoint_from names somebody.
+# midPoint stays closed unless midpoint_from names somebody.
 resource "hcloud_firewall" "this" {
   name   = var.name
   labels = var.labels
@@ -29,7 +29,7 @@ resource "hcloud_firewall" "this" {
       description = "midPoint"
       direction   = "in"
       protocol    = "tcp"
-      port        = "8080"
+      port        = tostring(var.midpoint_port)
       source_ips  = var.midpoint_from
     }
   }

@@ -24,6 +24,15 @@ midpoint_db_user: midpoint
 # generated on the server on the first run; midPoint reads it from this file
 midpoint_db_password_file: "{{ midpoint_home }}/db-password"
 
+# TLS in front of midPoint, for when something outside the server has to reach it (a reverse
+# proxy, an ingress). Off by default: without it midPoint is reachable through an SSH tunnel only.
+# nginx listens on this port with a certificate made on the server and passes requests to
+# midPoint on the loopback. The caller checks the certificate against midpoint_proxy_cert_name.
+midpoint_proxy_enabled: false
+midpoint_proxy_port: 8443
+midpoint_proxy_cert_name: "{{ inventory_hostname }}"
+midpoint_proxy_cert_dir: /etc/nginx/tls
+
 # Storage: one volume group on the extra disk, a file system each for what grows.
 # The sizes are small on purpose (it is a test server) and leave room in the group to grow them.
 storage_vg: vg0

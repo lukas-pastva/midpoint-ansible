@@ -9,8 +9,10 @@ ssh_key_name = "my-key"
 # who may reach SSH: your own address, and the automation that will run playbooks later
 ssh_from = ["203.0.113.10/32"]
 
-# who may reach midPoint on 8080, for example a reverse proxy; empty = SSH tunnel only
+# who may reach midPoint, for example a reverse proxy; empty = SSH tunnel only.
+# Over the internet use the TLS proxy of the playbook (port 8443), not midPoint's plain 8080.
 # midpoint_from = ["203.0.113.20/32"]
+# midpoint_port = 8443
 
 # server_type = "cx33"
 # location    = "fsn1"
@@ -22,4 +24,5 @@ ssh_from = ["203.0.113.10/32"]
 # ansible_vars = {
 #   midpoint_mem_init = "768m"
 #   midpoint_mem_max  = "1536m"
+#   midpoint_proxy_enabled = "true"   # nginx with TLS on 8443 in front of midPoint
 # }

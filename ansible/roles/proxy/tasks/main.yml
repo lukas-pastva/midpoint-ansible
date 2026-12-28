@@ -1,0 +1,79 @@
+---
+# TLS in front of midPoint: nginx with a certificate made on this server. midPoint itself keeps
+# answering plain HTTP on the loopback, where the runbooks expect it.
+- name: Install nginx
+  ansible.builtin.dnf:
+    name:
+      - nginx
+      - openssl
+      - python3-libsemanage
+    state: present
+
+- name: Directory for the key and the certificate
+  ansible.builtin.file:
+    path: "{{ midpoint_proxy_cert_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+# Self-signed on purpose: the one caller is given this very certificate to check against, which
+# is stricter than trusting every public authority. The key never leaves the server.
+- name: Make the key and the certificate (once)
+  ansible.builtin.command: >-
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650
+    -subj "/CN={{ midpoint_proxy_cert_name }}"
+    -addext "subjectAltName=DNS:{{ midpoint_proxy_cert_name }}"
+    -keyout {{ midpoint_proxy_cert_dir }}/midpoint.key
+    -out {{ midpoint_proxy_cert_dir }}/midpoint.crt
+  args:
+    creates: "{{ midpoint_proxy_cert_dir }}/midpoint.crt"
+
+- name: Only root reads the key
+  ansible.builtin.file:
+    path: "{{ midpoint_proxy_cert_dir }}/midpoint.key"
+    owner: root
+    group: root
+    mode: "0600"
+
+# Without this SELinux does not let nginx open a connection to midPoint. The port needs nothing:
+# 8443 is among the ports SELinux lets a web server listen on.
+- name: Let nginx connect to midPoint under SELinux
+  ansible.posix.seboolean:
+    name: httpd_can_network_connect
+    state: true
+    persistent: true
+  when: ansible_facts.selinux.status | default('disabled') == 'enabled'
+
+# The whole configuration, so that nothing listens that this file does not name
+# (the packaged one also serves a welcome page on port 80).
+- name: Configuration of nginx
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/nginx.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: nginx -t -c %s
+  notify: Reload nginx
+
+- name: Run nginx now and after a reboot
+  ansible.builtin.systemd_service:
+    name: nginx
+    enabled: true
+    state: started
+
+- name: Apply a changed configuration before the check
+  ansible.builtin.meta: flush_handlers
+
+# curl and not the uri module: the certificate carries a name, not the loopback address, and
+# only curl can be told which address that name has.
+- name: Check that midPoint answers through the proxy, with the certificate verified  # noqa: command-instead-of-module
+  ansible.builtin.command: >-
+    curl -sS --max-time 20
+    --cacert {{ midpoint_proxy_cert_dir }}/midpoint.crt
+    --resolve {{ midpoint_proxy_cert_name }}:{{ midpoint_proxy_port }}:127.0.0.1
+    https://{{ midpoint_proxy_cert_name }}:{{ midpoint_proxy_port }}/midpoint/actuator/health
+  register: proxy_health
+  changed_when: false
+  failed_when: "'UP' not in proxy_health.stdout"

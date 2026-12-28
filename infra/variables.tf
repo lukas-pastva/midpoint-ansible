@@ -49,6 +49,12 @@ variable "midpoint_from" {
   default     = []
 }
 
+variable "midpoint_port" {
+  description = "Port opened for midpoint_from: 8080 is midPoint itself (plain HTTP), 8443 the TLS proxy of the playbook (midpoint_proxy_enabled)."
+  type        = number
+  default     = 8080
+}
+
 variable "volume_size" {
   description = "Size in GB of the data volume that carries the LVM volume group (midPoint home and PostgreSQL)."
   type        = number

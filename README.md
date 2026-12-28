@@ -19,6 +19,7 @@ automated against it.
 | Repository | native PostgreSQL repository with audit and scheduler tables, in the schema of the role `midpoint`, which is not a superuser |
 | Storage | one LVM volume group (`vg0`) on a separate disk: 3 GB for the midPoint home, 5 GB for PostgreSQL, the rest left free so that a file system can be grown |
 | Network | only SSH is reachable, and only from the networks you name; midPoint through an SSH tunnel |
+| Optional | a TLS proxy on port 8443 for one named caller, for example a reverse proxy or an ingress somewhere else (see *Behind a reverse proxy*) |
 
 ```text
 /dev/sda1                  /                    operating system, /opt/midpoint (the software)
@@ -30,10 +31,11 @@ automated against it.
 
 ```text
 infra/      OpenTofu for Hetzner Cloud: server, data volume, firewall; writes ansible/inventory.yml
-ansible/    site.yml and three roles
+ansible/    site.yml and four roles
   roles/storage       volume group, logical volumes, XFS, mounts
   roles/postgresql    PostgreSQL server
   roles/midpoint      Java, the distribution, database and schema, config.xml, systemd unit
+  roles/proxy         optional: nginx with TLS in front of midPoint (off by default)
 ```
 
 The two halves are independent. Any RHEL-family 9 or 10 server with one empty extra disk will do
@@ -72,6 +74,47 @@ the example file) and from there to the inventory.
 
 To remove everything: `tofu destroy` in `infra/`. The data volume goes with it.
 
+## Behind a reverse proxy
+
+midPoint answers plain HTTP, so port 8080 should not be opened to another machine. When a reverse
+proxy or an ingress elsewhere has to reach it, switch on the proxy role: nginx listens on 8443
+with a certificate made on the server and passes requests to midPoint on the loopback.
+
+```hcl
+# infra/terraform.tfvars
+midpoint_from = ["203.0.113.20/32"]   # the one address that may connect
+midpoint_port = 8443
+ansible_vars = {
+  midpoint_proxy_enabled = "true"
+}
+```
+
+The certificate is signed by itself on purpose. The caller is given that very certificate
+(`/etc/nginx/tls/midpoint.crt`, it is not a secret) and checks the server against it and against
+the name in it, which is the name of the host in the inventory. That is stricter than trusting
+every public authority, needs no DNS name and no renewal for ten years. The private key stays on
+the server.
+
+For ingress-nginx in Kubernetes the other side is a Service of type `ExternalName`, a Secret with
+the certificate as `ca.crt`, and these annotations on the Ingress:
+
+```yaml
+nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+nginx.ingress.kubernetes.io/proxy-ssl-secret: "<namespace>/<secret>"
+nginx.ingress.kubernetes.io/proxy-ssl-verify: "on"
+nginx.ingress.kubernetes.io/proxy-ssl-name: "midpoint-vm"      # the name in the certificate
+nginx.ingress.kubernetes.io/proxy-ssl-server-name: "on"
+```
+
+Two things cost time here and are worth knowing:
+
+- `externalName` must be a DNS name. With a bare IP address ingress-nginx accepts the Service
+  and then answers 503, because its balancer looks the address up in DNS.
+- The `proxy-ssl-*` settings apply to the whole host, including the request that
+  `auth-url` makes. If the Ingress also uses external authentication over HTTPS (oauth2-proxy,
+  for example), that request fails and the Ingress answers 500. Point `auth-url` at the
+  authentication service inside the cluster over HTTP instead.
+
 ## Passwords
 
 Nothing secret is in this repository, and the playbook keeps secrets on the server.
@@ -109,7 +152,9 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
 
 ## Not covered
 
-TLS and a reverse proxy, backups, upgrades of midPoint or PostgreSQL (the playbook installs, it
+A certificate from a public authority and publishing midPoint to the internet directly (the
+proxy role is meant for one caller that is given the certificate), telling midPoint about
+`X-Forwarded-*` headers, backups, upgrades of midPoint or PostgreSQL (the playbook installs, it
 does not migrate), more than one midPoint node, tuning of PostgreSQL.
 
 ## Tested
@@ -128,12 +173,16 @@ midPoint 4.11.2 with a 1536 MB heap.
 | midPoint log after the first start | no `ERROR` line |
 | Login | `administrator` with the password the playbook saved, through the REST API on the server |
 | From outside | ports 8080 and 5432 closed, SSH open to the named networks only |
+| Proxy role | midPoint answers on 8443 with the certificate verified; the port is closed to everybody but the named caller |
+| Behind an ingress | ingress-nginx 1.15 in a Kubernetes cluster elsewhere, with the certificate verified and a Google sign-in in front: the login page of midPoint loads in a browser, with its styles and scripts |
 | Reboot of the server | file systems mounted, PostgreSQL and then midPoint started by themselves, midPoint up again in about a minute and a half |
 | Memory on the 4 GB server | midPoint about 1.5 GB, 1.5 GB still available |
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
-the default 2 GB heap on a larger server, other clouds. The image used has SELinux in
-permissive mode, so the labelling step has not been proven under enforcing.
+the default 2 GB heap on a larger server, other clouds, and a login and work in midPoint
+through the ingress (only the login page was loaded that way). The image used has SELinux in
+permissive mode, so neither the labelling step nor the SELinux switch for nginx has been proven
+under enforcing.
 
 ## Licence
 

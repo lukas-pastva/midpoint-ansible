@@ -1,0 +1,40 @@
+---
+# A file system is "fine again" under this; the playbooks say whether they got there.
+disk_space_target_percent: 70
+
+# --- Logs ---------------------------------------------------------------------------------
+disk_space_log_dir: "{{ midpoint_home }}/log"
+# the file midPoint writes to: it is never deleted, only emptied in place
+disk_space_live_log: "{{ disk_space_log_dir }}/midpoint.log"
+# what midPoint's default log configuration leaves behind (midpoint-<date>.<n>.log), plus
+# the same files compressed by an earlier run
+disk_space_rotated_patterns:
+  - "midpoint-20??-??-??.*.log"
+  - "midpoint-20??-??-??.*.log.gz"
+# rotated files older than this many days go; lower it to 1 when 3 does not free enough
+disk_space_rotated_keep_days: 3
+# delete, or compress: for logs of an incident that is still being investigated
+disk_space_rotated_action: delete
+# the live log is cut only when it is larger than this
+disk_space_live_log_max_mb: 1024
+# its newest lines are saved first, because they are what explains the incident
+disk_space_live_log_keep_lines: 200000
+# where they are saved; has to be another file system than the one that is full
+disk_space_saved_dir: /var/tmp
+
+# --- Audit --------------------------------------------------------------------------------
+# Audit records are evidence. Only records older than the retention agreed with the customer
+# are deleted; to delete younger ones, somebody has to change this number on purpose.
+disk_space_audit_retention_months: 3
+# delete what is older than this date (YYYY-MM-DD); empty means today minus the retention.
+# A date inside the retention is refused.
+disk_space_audit_cutoff: ""
+# small batches with a pause: every deleted row is first written to the transaction log,
+# which needs disk space, the very thing the server is short of
+disk_space_audit_batch: 20000
+disk_space_audit_pause: 5
+# seconds the deleting may take before Ansible gives up waiting
+disk_space_audit_timeout: 14400
+# when set, the records are first exported there with ninja (zip); has to be another file
+# system than the database, and writable for the midPoint user
+disk_space_audit_export_dir: ""

@@ -1,0 +1,14 @@
+---
+# A disk usage alert fired, or somebody saw "No space left on device". Start here: this reads
+# what is full and why, changes nothing and can be run at any time.
+#
+#   ansible-playbook disk-report.yml
+- name: What is full on the midPoint server and why
+  hosts: midpoint
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Report on disk space
+      ansible.builtin.include_role:
+        name: disk_space
+        tasks_from: report

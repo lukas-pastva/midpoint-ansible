@@ -1,0 +1,135 @@
+---
+# What is full and why. Everything here only reads.
+
+- name: How full the file systems are
+  ansible.builtin.command: df --output=pcent,target {{ midpoint_home }} {{ postgresql_data }}
+  register: disk_space_df
+  changed_when: false
+  check_mode: false
+
+- name: File systems and logs
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd /
+    home={{ midpoint_home }}
+    logs={{ disk_space_log_dir }}
+    live={{ disk_space_live_log }}
+    section() { printf '\n== %s\n' "$1"; }
+
+    section "File systems (the alerts: warning at 80 %, critical at 90 %)"
+    df -h --output=source,size,used,avail,pcent,target "$home" {{ postgresql_data }} / | awk '!seen[$0]++'
+
+    section "Biggest directories under $home"
+    du -xh --max-depth=2 "$home" 2>/dev/null | grep -v '^0' | sort -h | tail -12
+
+    section "Log directory, biggest first"
+    ls -lhS --time-style=long-iso "$logs" | head -15
+
+    section "Rotated logs older than {{ disk_space_rotated_keep_days }} days (what disk-free-logs.yml would take)"
+    find "$logs" -maxdepth 1 -type f \( {% for p in disk_space_rotated_patterns %}{{ '-o ' if not loop.first else '' }}-name '{{ p }}' {% endfor %}\) \
+      -mmin +{{ disk_space_rotated_keep_days | int * 1440 }} -printf '%s\n' \
+      | awk '{ n++; s += $1 } END { printf "%d files, %.0f MB\n", n, s / 1048576 }'
+
+    section "Live log (cut by disk-free-logs.yml when over {{ disk_space_live_log_max_mb }} MB)"
+    if [ -f "$live" ]; then
+      echo "$(du -h --apparent-size "$live" | cut -f1), last written $(date -r "$live" '+%F %T')"
+      echo "levels in its last {{ disk_space_live_log_keep_lines }} lines:"
+      tail -n {{ disk_space_live_log_keep_lines | int }} "$live" | grep -oE ' (TRACE|DEBUG|INFO|WARN|ERROR) ' | sort | uniq -c | sort -rn
+      echo "loudest components there:"
+      tail -n {{ disk_space_live_log_keep_lines | int }} "$live" | grep -oE '\([A-Za-z0-9_.$]+\):' | sort | uniq -c | sort -rn | head -5
+    else
+      echo "not there"
+    fi
+
+    section "Heap dumps, exports and traces (no playbook removes these: ask who needs them)"
+    found="$(find "$home" -xdev -name '*.hprof' -printf '%s %p\n' 2>/dev/null | awk '{ printf "%.0f MB  %s\n", $1 / 1048576, $2 }')"
+    echo "${found:-no heap dumps}"
+    du -sh "$home/export" "$home/trace" 2>/dev/null
+
+    section "Deleted files that a process still holds open (their space is not free until it restarts)"
+    held="$(find /proc/[0-9]*/fd -lname "$home/*(deleted)" -printf '%p\n' 2>/dev/null | while read -r fd; do
+      pid="$(echo "$fd" | cut -d/ -f3)"
+      printf '%d MB  pid %s (%s)  %s\n' "$(( $(stat -L -c %s "$fd" 2>/dev/null || echo 0) / 1048576 ))" \
+        "$pid" "$(cat "/proc/$pid/comm" 2>/dev/null)" "$(readlink "$fd")"
+    done | sort -rn | head -10)"
+    echo "${held:-none}"
+    true
+  args:
+    executable: /bin/bash
+  register: disk_space_report_files
+  changed_when: false
+  check_mode: false
+
+- name: State of PostgreSQL
+  ansible.builtin.systemd_service:
+    name: "{{ postgresql_service }}"
+  register: disk_space_pg
+  check_mode: false
+
+- name: Database and audit
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd /
+    printf '\n== PostgreSQL\n'
+    echo "transaction log (pg_wal): $(du -sh {{ postgresql_data }}/pg_wal | cut -f1); PostgreSQL keeps it under about" \
+      "$(runuser -u postgres -- psql -qAt -c 'SHOW max_wal_size') by itself. Far over that: call the database engineer."
+    runuser -u postgres -- psql -d {{ midpoint_db_name }} -q -v ON_ERROR_STOP=1 -P pager=off -P footer=off <<'SQL'
+    SET search_path TO {{ midpoint_db_user }}, public;
+    \echo
+    \echo == Ten biggest tables (audit lives in ma_audit_*)
+    SELECT relname AS "table", pg_size_pretty(pg_total_relation_size(relid)) AS size
+    FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 10;
+    \echo
+    \echo == Audit events by month
+    SELECT to_char(date_trunc('month', timestamp), 'YYYY-MM') AS month, count(*) AS events
+    FROM ma_audit_event GROUP BY 1 ORDER BY 1;
+    \echo
+    \echo == Older than the retention of {{ disk_space_audit_retention_months }} months (what disk-free-audit.yml would take)
+    SELECT (now() - interval '{{ disk_space_audit_retention_months | int }} months')::date AS "cut-off", count(*) AS "events older"
+    FROM ma_audit_event WHERE timestamp < (now() - interval '{{ disk_space_audit_retention_months | int }} months')::date;
+    \echo
+    \echo == Events per day in the last two weeks (is there a jump?)
+    SELECT timestamp::date AS day, count(*) AS events
+    FROM ma_audit_event WHERE timestamp > now() - interval '14 days' GROUP BY 1 ORDER BY 1;
+    \echo
+    \echo == Who produced the events of the last 24 hours
+    SELECT eventType AS type, channel, initiatorName AS initiator, count(*) AS events
+    FROM ma_audit_event WHERE timestamp > now() - interval '24 hours'
+    GROUP BY 1, 2, 3 ORDER BY events DESC LIMIT 10;
+    \echo
+    \echo == The Cleanup task, which is what normally removes old audit records
+    SELECT nameOrig AS task, executionState AS execution, schedulingState AS scheduling, resultStatus AS result,
+           lastRunFinishTimestamp::timestamp(0) AS "last run finished"
+    FROM m_task WHERE oid = '00000000-0000-0000-0000-000000000005';
+    SQL
+  args:
+    executable: /bin/bash
+  register: disk_space_report_db
+  changed_when: false
+  check_mode: false
+  when: disk_space_pg.status.ActiveState == 'active'
+
+- name: Show the report
+  ansible.builtin.debug:
+    msg: >-
+      {{ disk_space_report_files.stdout_lines
+         + (disk_space_report_db.stdout_lines | default(disk_space_pg_down))
+         + ['', '== What to do'] + disk_space_advice }}
+  vars:
+    disk_space_pg_down:
+      - ""
+      - "== PostgreSQL"
+      - "{{ postgresql_service }} is NOT running ({{ disk_space_pg.status.ActiveState }})."
+      - "Do not delete anything in {{ postgresql_data }}, whatever its name or size: call the database engineer."
+    disk_space_levels: "{{ disk_space_df.stdout_lines[1:] | map('split') | list }}"
+    disk_space_logs_percent: "{{ disk_space_levels[0][0] | replace('%', '') | int }}"
+    disk_space_db_percent: "{{ disk_space_levels[1][0] | replace('%', '') | int }}"
+    disk_space_advice:
+      - >-
+        {{ disk_space_levels[0][1] }} is at {{ disk_space_logs_percent }} %:
+        {{ 'run disk-free-logs.yml (first with --check to see what it would do)'
+           if disk_space_logs_percent | int >= disk_space_target_percent | int else 'nothing to do' }}
+      - >-
+        {{ disk_space_levels[1][1] }} is at {{ disk_space_db_percent }} %:
+        {{ 'run disk-free-audit.yml (first with --check), unless the space is taken by something other than the audit tables above'
+           if disk_space_db_percent | int >= disk_space_target_percent | int else 'nothing to do' }}

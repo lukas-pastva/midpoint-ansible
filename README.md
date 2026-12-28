@@ -21,6 +21,7 @@ automated against it.
 | Network | only SSH is reachable, and only from the networks you name; midPoint through an SSH tunnel |
 | Optional | a TLS proxy on port 8443 for one named caller, for example a reverse proxy or an ingress somewhere else (see *Behind a reverse proxy*) |
 | Optional | monitoring: metrics of midPoint and of the server, pushed to a Prometheus elsewhere (see *Monitoring*) |
+| For the day a disk fills up | three playbooks: a report that changes nothing, one that frees space taken by logs, one that deletes audit records older than the retention (see *When a disk fills up*) |
 
 ```text
 /dev/sda1                  /                    operating system, /opt/midpoint (the software)
@@ -32,12 +33,13 @@ automated against it.
 
 ```text
 infra/      OpenTofu for Hetzner Cloud: server, data volume, firewall; writes ansible/inventory.yml
-ansible/    site.yml and five roles
+ansible/    site.yml and five roles that install; three playbooks for a disk that is filling up
   roles/storage       volume group, logical volumes, XFS, mounts
   roles/postgresql    PostgreSQL server
   roles/midpoint      Java, the distribution, database and schema, config.xml, systemd unit
   roles/proxy         optional: nginx with TLS in front of midPoint (off by default)
   roles/monitoring    optional: node_exporter, midpoint-exporter and a Prometheus agent (off by default)
+  roles/disk_space    what disk-report.yml, disk-free-logs.yml and disk-free-audit.yml do
 ```
 
 The two halves are independent. Any RHEL-family 9 or 10 server with one empty extra disk will do
@@ -163,6 +165,69 @@ of `administrator`. That works on a fresh installation. Once that password has b
 playbook cannot create the user any more; if it then finds that the exporter cannot log in, it
 stops and says what to do by hand.
 
+## When a disk fills up
+
+Two things on a midPoint server grow all the time and cause nearly every "disk full" incident:
+its log files, and the audit records in the database. The usual runbook for a disk usage alert
+is: find out which file system is full, free space in the logs or in the audit data, check that
+everything works, then find the cause. Three playbooks do the first three steps and collect the
+facts for the fourth. They can be run by hand, or as jobs in AWX or Ascender with an approval
+in front of the two that change something.
+
+| Playbook | What it does | Changes |
+|---|---|---|
+| `disk-report.yml` | file systems; biggest directories of the midPoint home; rotated logs and what a clean-up would take; log levels and loudest components in the live log; heap dumps, exports and traces; deleted files a process still holds open; transaction log; ten biggest tables; audit events by month, per day and by who produced them; the Cleanup task. Ends with which playbook to run | nothing |
+| `disk-free-logs.yml` | deletes (or compresses) rotated log files older than 3 days; a live log over 1 GB is emptied in place after its last 200 000 lines are saved on another file system | log files |
+| `disk-free-audit.yml` | deletes audit events older than the retention (3 months) in batches of 20 000 with a pause, optionally after exporting them with ninja; then a plain `VACUUM` | audit records |
+
+```bash
+cd ansible
+ansible-playbook disk-report.yml
+ansible-playbook disk-free-logs.yml --check      # the plan, nothing changes
+ansible-playbook disk-free-logs.yml
+ansible-playbook disk-free-audit.yml --check
+ansible-playbook disk-free-audit.yml -e disk_space_audit_export_dir=/mnt/archive
+```
+
+midPoint keeps running through all of it and is never restarted. Both clean-ups end with a check
+(both services, midPoint's health, tasks that are suspended or ended with an error) and with a
+few lines to paste into the ticket: what was removed and the file system before and after.
+
+What the playbooks refuse to do is the point of them:
+
+- **The live log is never deleted,** only emptied in place: midPoint has it open, and a deleted
+  file keeps its space until the process restarts. It is emptied only after its end has been
+  saved on another file system and the saved copy reads back.
+- **A log file that some process still has open is left alone,** whatever its name is.
+- **Nothing in the PostgreSQL data directory is touched.** Space in the database is freed with
+  SQL only. When PostgreSQL is not running, the playbook stops and says what not to do.
+- **No audit record younger than the retention is deleted.** A cut-off date inside the retention
+  is refused; to go further somebody has to lower `disk_space_audit_retention_months` on purpose.
+- **It stops when the space is not taken by audit:** when the biggest table is not an audit
+  table, or the transaction log is more than twice `max_wal_size` (something holds it back, and
+  deleting rows would only add to it).
+- **It stops deleting when the free space falls** under half of what it was at the start.
+- **With an export asked for, nothing is deleted unless the export file is there.**
+- **No `VACUUM FULL`:** it needs as much free space as the table and blocks midPoint.
+
+After audit records are deleted the file system does not have to get emptier. PostgreSQL keeps
+the freed space inside the table files and fills it with new records, so the tables stop growing
+for as long as it took to produce what was deleted. That ends the incident; getting the space
+back to the file system is a job for a maintenance window.
+
+The settings are in `ansible/roles/disk_space/defaults/main.yml`; the ones changed most often:
+
+| Variable | Default | |
+|---|---|---|
+| `disk_space_rotated_keep_days` | `3` | rotated logs older than this go; `1` when 3 does not free enough |
+| `disk_space_rotated_action` | `delete` | `compress` for logs of an incident that is still being investigated |
+| `disk_space_live_log_max_mb` | `1024` | the live log is cut only over this size |
+| `disk_space_saved_dir` | `/var/tmp` | where the end of the live log is saved; another file system than the logs |
+| `disk_space_audit_retention_months` | `3` | what was agreed with the customer; midPoint's default clean-up policy is 3 months |
+| `disk_space_audit_cutoff` | today minus the retention | an older date, `YYYY-MM-DD`, to delete less |
+| `disk_space_audit_export_dir` | not set | export the events there first; another file system than the database, writable for `midpoint` |
+| `disk_space_target_percent` | `70` | under this a file system counts as fine again |
+
 ## Passwords
 
 Nothing secret is in this repository, and the playbook keeps secrets on the server.
@@ -233,6 +298,30 @@ midPoint 4.11.2 with a 1536 MB heap.
 | Monitoring role, first run | node_exporter 1.13.1, midpoint-exporter 0.2.1 and Prometheus 3.17.0 as an agent installed; role and user `exporter` created in midPoint; all six collectors of the exporter read midPoint; the receiver (Prometheus behind an ingress with HTTP Basic) accepted the samples, none refused; a second run changes nothing |
 | What arrives | about 150 series of midPoint and 680 of the server, under one `instance`; the three services together take about 140 MB of memory |
 | Disk alert, for real | the 3 GB file system of the midPoint home filled to 87 %: `MidpointHostDiskUsageHigh` fired after its 10 minutes and was delivered by e-mail; filled to 93 %: `MidpointHostDiskAlmostFull` fired after its 5 minutes; files removed: both resolved. midPoint stayed up, no error in its log |
+
+The three disk playbooks, on the same server and the same day, with midPoint running:
+
+| What | Result |
+|---|---|
+| Report | names the file system over the target and the playbook to run; with PostgreSQL stopped it says so, and that nothing in the data directory may be deleted |
+| Logs, `--check` | lists the two files and the cut of the live log; nothing on the server changed |
+| Logs, for real | file system at 77 %: two rotated files older than 3 days deleted (500 MB), the live log of 1.1 GB emptied after its last 200 000 lines were saved to `/var/tmp`; 20 % after, the run took 12 seconds |
+| midPoint after its log was emptied | not restarted; its next message landed at the start of the file (15 kB long, 16 kB on disk: no hole), because it holds the file open for appending |
+| Logs, other paths | `compress` gzips instead of deleting; a later run with `delete` takes the compressed file; a repeated run changes nothing; a place for the saved copy on the file system of the logs is refused |
+| Audit, `--check` | 240 000 events older than the cut-off, by month; nothing changed |
+| Audit, for real | 761 MB of audit tables: the 240 000 events from January to August exported by ninja first (305 MB of XML, a 10 MB zip, about a minute), then deleted in 12 batches in about two minutes |
+| Database after | the 480 000 deltas and 240 000 references of those events gone with them, no orphans; the 20 000 events inside the retention and the 404 real ones untouched; audit tables 761 MB before and after, as described above |
+| Guards | refused: a server where the biggest table is not audit; a cut-off inside the retention; a second run with nothing old left (ends with whom to ask); PostgreSQL stopped. A run whose export file could not be found stopped before deleting anything |
+| PostgreSQL stopped for a few seconds | midPoint logged warnings from its connection pool and answered `UP` again as soon as the database was back, without a restart |
+
+The old logs and audit records of that test were made up for it (files with the names midPoint's
+default log configuration produces, events marked as synthetic) and removed afterwards.
+
+Not tested there: a file system that is really full (77 % was the most; compressing needs room
+for the compressed copy), a database file system anywhere near full, the stop on falling free
+space, audit tables of a real size (the batch size and pause are the runbook's, the timing on
+hundreds of millions of rows is not known), partitioned audit tables (there dropping a partition
+is the way), and a database on a host of its own.
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint

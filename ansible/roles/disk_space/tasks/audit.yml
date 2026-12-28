@@ -1,0 +1,318 @@
+---
+# Free space taken by audit records: delete the ones older than the retention, in small
+# batches, with SQL only. midPoint keeps running. With --check the plan is shown and nothing
+# changes.
+#
+# What this never does: touch a file in the PostgreSQL data directory, delete a record
+# younger than the retention, or run VACUUM FULL (it needs as much free space as the table
+# and blocks midPoint for the whole run).
+
+- name: Settings make sense
+  ansible.builtin.assert:
+    that:
+      - disk_space_audit_retention_months | int >= 1
+      - disk_space_audit_batch | int > 0
+      - disk_space_audit_cutoff == '' or disk_space_audit_cutoff is match('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+    fail_msg: "disk_space_audit_retention_months is at least 1, disk_space_audit_cutoff is a date written as YYYY-MM-DD"
+    quiet: true
+
+- name: State of PostgreSQL
+  ansible.builtin.systemd_service:
+    name: "{{ postgresql_service }}"
+  register: disk_space_pg
+  check_mode: false
+
+- name: PostgreSQL has to be running
+  ansible.builtin.assert:
+    that: disk_space_pg.status.ActiveState == 'active'
+    fail_msg: >-
+      {{ postgresql_service }} is {{ disk_space_pg.status.ActiveState }}. If its log says "No space left on device",
+      call the database engineer now. Do not make room by deleting files in {{ postgresql_data }}: that destroys the
+      database. The safe ways out are growing the volume or removing files that do not belong to the database.
+    quiet: true
+
+- name: File system of the database before
+  ansible.builtin.command: df --output=pcent,avail,target -BM {{ postgresql_data }}
+  register: disk_space_db_before
+  changed_when: false
+  check_mode: false
+
+- name: Size of the transaction log
+  ansible.builtin.command: du -sb {{ postgresql_data }}/pg_wal
+  register: disk_space_wal
+  changed_when: false
+  check_mode: false
+
+- name: Audit tables before
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd /
+    runuser -u postgres -- psql -d {{ midpoint_db_name }} -qAt -v ON_ERROR_STOP=1 <<'SQL'
+    SET search_path TO {{ midpoint_db_user }}, public;
+    SELECT json_build_object(
+      'retention_cutoff', (now() - interval '{{ disk_space_audit_retention_months | int }} months')::date,
+      'events', (SELECT count(*) FROM ma_audit_event),
+      'oldest', (SELECT min(timestamp)::date FROM ma_audit_event),
+      'audit_bytes', (SELECT coalesce(sum(pg_total_relation_size(c.oid)), 0)
+                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = '{{ midpoint_db_user }}' AND c.relkind = 'r' AND c.relname LIKE 'ma\_audit\_%'),
+      'biggest_table', (SELECT relname FROM pg_stat_user_tables ORDER BY pg_total_relation_size(relid) DESC LIMIT 1),
+      'wal_limit_bytes', pg_size_bytes(current_setting('max_wal_size')));
+    SQL
+  args:
+    executable: /bin/bash
+  register: disk_space_audit_before
+  changed_when: false
+  check_mode: false
+
+- name: Cut-off date
+  ansible.builtin.set_fact:
+    disk_space_audit: "{{ disk_space_audit_before.stdout | from_json }}"
+    disk_space_cutoff: "{{ disk_space_audit_cutoff or (disk_space_audit_before.stdout | from_json).retention_cutoff }}"
+
+- name: The cut-off must not reach into the retention
+  ansible.builtin.assert:
+    that: disk_space_cutoff <= disk_space_audit.retention_cutoff
+    fail_msg: >-
+      {{ disk_space_cutoff }} is younger than the retention of {{ disk_space_audit_retention_months }} months
+      (which ends at {{ disk_space_audit.retention_cutoff }}). Younger records need the customer's written approval;
+      when you have it, lower disk_space_audit_retention_months on purpose.
+    quiet: true
+
+# Two signs of a different problem. The biggest table is not an audit table: something else
+# grows. The transaction log is far over the limit PostgreSQL keeps it under by itself
+# (max_wal_size): something holds it back, such as a replication slot or failing archiving,
+# and deleting rows would only add to it.
+- name: The space has to be taken by the audit tables
+  ansible.builtin.assert:
+    that:
+      - disk_space_audit.biggest_table is match('ma_audit_')
+      - disk_space_wal.stdout.split()[0] | int <= 2 * disk_space_audit.wal_limit_bytes | int
+    fail_msg: >-
+      This does not look like the audit growing: the biggest table is {{ disk_space_audit.biggest_table }}, the audit
+      tables take {{ (disk_space_audit.audit_bytes | int / 1048576) | round | int }} MB and the transaction log (pg_wal)
+      {{ (disk_space_wal.stdout.split()[0] | int / 1048576) | round | int }} MB, where PostgreSQL normally keeps it under
+      {{ (disk_space_audit.wal_limit_bytes | int / 1048576) | round | int }} MB. It is a different problem: stop here
+      and call the database engineer. Nothing was changed.
+    quiet: true
+
+- name: Events older than the cut-off, by month
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd /
+    runuser -u postgres -- psql -d {{ midpoint_db_name }} -qAt -F ' ' -v ON_ERROR_STOP=1 <<'SQL'
+    SET search_path TO {{ midpoint_db_user }}, public;
+    SELECT to_char(date_trunc('month', timestamp), 'YYYY-MM'), count(*)
+    FROM ma_audit_event WHERE timestamp < '{{ disk_space_cutoff }}' GROUP BY 1 ORDER BY 1;
+    SQL
+  args:
+    executable: /bin/bash
+  register: disk_space_audit_old
+  changed_when: false
+  check_mode: false
+
+- name: Count them
+  ansible.builtin.set_fact:
+    disk_space_audit_old_count: "{{ disk_space_audit_old.stdout_lines | map('split') | map('last') | map('int') | sum }}"
+
+- name: Show the plan
+  ansible.builtin.debug:
+    msg:
+      - >-
+        {{ disk_space_db_before.stdout_lines[-1].split()[2] }} is at
+        {{ disk_space_db_before.stdout_lines[-1].split()[0] | replace('%', ' %') }};
+        the audit tables take {{ (disk_space_audit.audit_bytes | int / 1048576) | round | int }} MB
+        and hold {{ disk_space_audit.events }} events, the oldest from {{ disk_space_audit.oldest }}
+      - >-
+        delete the {{ disk_space_audit_old_count }} events older than {{ disk_space_cutoff }}
+        (retention {{ disk_space_audit_retention_months }} months), {{ disk_space_audit_batch }} at a time;
+        by month: {{ disk_space_audit_old.stdout_lines | join(', ') | default('none', true) }}
+      - >-
+        {{ 'first export them to ' ~ disk_space_audit_export_dir if disk_space_audit_export_dir
+           else 'no export first (disk_space_audit_export_dir is not set)' }}
+
+- name: There has to be something older than the cut-off
+  ansible.builtin.assert:
+    that: disk_space_audit_old_count | int > 0
+    fail_msg: >-
+      Nothing is older than {{ disk_space_cutoff }}, so there is nothing that may be deleted without the customer.
+      If the disk keeps filling, this is a decision between more disk and a shorter retention: escalate to the
+      Operations Team Lead. Nothing was changed.
+    quiet: true
+
+- name: Export what will be deleted
+  when: disk_space_audit_export_dir | length > 0
+  block:
+    # a fact, so that the time in the name is read once and not again by every task that uses it
+    - name: Name of the export
+      ansible.builtin.set_fact:
+        disk_space_export_file: >-
+          {{ disk_space_audit_export_dir }}/audit-before-{{ disk_space_cutoff }}-{{ now(utc=true, fmt='%Y%m%d-%H%M%S') }}.zip
+
+    - name: Place for the export
+      ansible.builtin.stat:
+        path: "{{ disk_space_audit_export_dir }}"
+      register: disk_space_export_stat
+
+    - name: Data directory of the database
+      ansible.builtin.stat:
+        path: "{{ postgresql_data }}"
+      register: disk_space_data_stat
+
+    - name: The export must land on another file system than the database
+      ansible.builtin.assert:
+        that:
+          - disk_space_export_stat.stat.exists
+          - disk_space_export_stat.stat.isdir
+          - disk_space_export_stat.stat.dev != disk_space_data_stat.stat.dev
+        fail_msg: >-
+          {{ disk_space_audit_export_dir }} is missing or is on the file system of the database. Nothing was deleted.
+        quiet: true
+
+    - name: Export with ninja as the midPoint user
+      ansible.builtin.command:
+        argv:
+          - runuser
+          - -u
+          - "{{ midpoint_user }}"
+          - --
+          - env
+          - "MIDPOINT_HOME={{ midpoint_home }}"
+          - "JAVA_HOME={{ midpoint_java_home }}"
+          - "{{ midpoint_install_dir }}/bin/ninja.sh"
+          - export-audit
+          - -z
+          - -o
+          - "{{ disk_space_export_file }}"
+          - -f
+          - '% timestamp < "{{ disk_space_cutoff }}"'
+        chdir: /tmp
+      register: disk_space_export
+      changed_when: true
+
+    - name: The export is there
+      ansible.builtin.stat:
+        path: "{{ disk_space_export_file }}"
+      register: disk_space_export_done
+      failed_when: not disk_space_export_done.stat.exists or disk_space_export_done.stat.size == 0
+      when: not ansible_check_mode
+
+# One table only: the database removes the matching rows of the child tables by itself.
+# A batch, a line, a pause. It stops when nothing older is left, and also when the free space
+# falls under half of what it was at the start: deleting must never be what fills the disk.
+- name: Delete the old events in batches
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd /
+    free() { df --output=avail -BM {{ postgresql_data }} | tail -1 | tr -dc 0-9; }
+    at_start="$(free)"
+    total=0
+    while true; do
+      n="$(runuser -u postgres -- psql -d {{ midpoint_db_name }} -qAt -v ON_ERROR_STOP=1 <<'SQL'
+    SET search_path TO {{ midpoint_db_user }}, public;
+    WITH batch AS (
+        DELETE FROM ma_audit_event
+        WHERE (id, timestamp) IN (
+            SELECT id, timestamp FROM ma_audit_event
+            WHERE timestamp < '{{ disk_space_cutoff }}'
+            LIMIT {{ disk_space_audit_batch | int }})
+        RETURNING 1)
+    SELECT count(*) FROM batch;
+    SQL
+    )"
+      total=$((total + n))
+      now="$(free)"
+      echo "$(date +%T) deleted $n, $total so far, free $now MB"
+      [ "$n" -gt 0 ] || break
+      if [ "$((now * 2))" -lt "$at_start" ]; then
+        echo "STOPPED: free space fell from $at_start MB to $now MB while deleting. Call the database engineer." >&2
+        exit 3
+      fi
+      sleep {{ disk_space_audit_pause | int }}
+    done
+    echo "TOTAL $total"
+  args:
+    executable: /bin/bash
+  register: disk_space_deleted
+  changed_when: true
+  async: "{{ disk_space_audit_timeout | int }}"
+  poll: 10
+
+- name: Show the batches
+  ansible.builtin.debug:
+    msg: "{{ disk_space_deleted.stdout_lines | default(['check mode: nothing was deleted']) }}"
+
+# Plain VACUUM: the freed space becomes usable for new audit records. It mostly stays inside
+# the table files, so df does not have to move.
+- name: Make the freed space usable
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd /
+    runuser -u postgres -- psql -d {{ midpoint_db_name }} -q -v ON_ERROR_STOP=1 <<'SQL'
+    SET search_path TO {{ midpoint_db_user }}, public;
+    VACUUM (ANALYZE) ma_audit_event;
+    VACUUM (ANALYZE) ma_audit_delta;
+    VACUUM (ANALYZE) ma_audit_ref;
+    VACUUM (ANALYZE) ma_audit_payload;
+    SQL
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Audit tables after
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd /
+    runuser -u postgres -- psql -d {{ midpoint_db_name }} -qAt -v ON_ERROR_STOP=1 <<'SQL'
+    SET search_path TO {{ midpoint_db_user }}, public;
+    SELECT json_build_object(
+      'events', (SELECT count(*) FROM ma_audit_event),
+      'oldest', (SELECT min(timestamp)::date FROM ma_audit_event),
+      'audit_bytes', (SELECT coalesce(sum(pg_total_relation_size(c.oid)), 0)
+                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                      WHERE n.nspname = '{{ midpoint_db_user }}' AND c.relkind = 'r' AND c.relname LIKE 'ma\_audit\_%'));
+    SQL
+  args:
+    executable: /bin/bash
+  register: disk_space_audit_after
+  changed_when: false
+  check_mode: false
+
+- name: File system of the database after
+  ansible.builtin.command: df --output=pcent,avail,target -BM {{ postgresql_data }}
+  register: disk_space_db_after
+  changed_when: false
+  check_mode: false
+
+- name: Check that everything works
+  ansible.builtin.import_tasks: verify.yml
+
+- name: Result, for the ticket
+  ansible.builtin.debug:
+    msg: "{{ disk_space_result | select | list }}"
+  vars:
+    disk_space_was: "{{ disk_space_db_before.stdout_lines[-1].split() }}"
+    disk_space_is: "{{ disk_space_db_after.stdout_lines[-1].split() }}"
+    disk_space_now: "{{ disk_space_audit_after.stdout | from_json }}"
+    disk_space_result:
+      - "{{ 'CHECK MODE: nothing was changed, this is what a real run would do.' if ansible_check_mode else '' }}"
+      - >-
+        audit events older than {{ disk_space_cutoff }} (retention {{ disk_space_audit_retention_months }} months):
+        {{ disk_space_audit_old_count if ansible_check_mode else (disk_space_deleted.stdout_lines | default(['TOTAL ?']) | last | replace('TOTAL ', '')) }}
+        {{ 'would be deleted' if ansible_check_mode else 'deleted' }};
+        {{ disk_space_now.events }} {{ 'are there now' if ansible_check_mode else 'are left' }},
+        the oldest from {{ disk_space_now.oldest }}
+      - >-
+        {{ 'exported first to ' ~ disk_space_export_file if disk_space_audit_export_dir and not ansible_check_mode else '' }}
+      - >-
+        audit tables: {{ (disk_space_audit.audit_bytes | int / 1048576) | round | int }} MB before,
+        {{ (disk_space_now.audit_bytes | int / 1048576) | round | int }} MB after
+      - >-
+        {{ disk_space_was[2] }}: {{ disk_space_was[0] | replace('%', ' %') }} ({{ disk_space_was[1] }} free) before,
+        {{ disk_space_is[0] | replace('%', ' %') }} ({{ disk_space_is[1] }} free) after
+      - >-
+        The file system does not have to get emptier: PostgreSQL keeps the freed space inside the table files
+        and fills it with new audit records, so the tables stop growing for as long as it took to produce what
+        was deleted. Record the number of deleted events, not df. If the alert has to clear, plan a rewrite of
+        the tables or a bigger volume with the database engineer for a maintenance window.
+      - "Before the ticket is closed: find out why the audit grew (events per day, who produced them and the Cleanup task in disk-report.yml)."

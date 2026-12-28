@@ -1,0 +1,16 @@
+---
+# The file system of the database is filling up with audit records. The ones older than the
+# retention are deleted in small batches, with SQL only. midPoint keeps running.
+#
+#   ansible-playbook disk-free-audit.yml --check       # what would it do
+#   ansible-playbook disk-free-audit.yml
+#   ansible-playbook disk-free-audit.yml -e disk_space_audit_export_dir=/mnt/archive
+- name: Free the space taken by audit records older than the retention
+  hosts: midpoint
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Audit
+      ansible.builtin.include_role:
+        name: disk_space
+        tasks_from: audit

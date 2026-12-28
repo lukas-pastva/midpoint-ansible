@@ -1,0 +1,60 @@
+---
+# After any clean-up: does everything work? Reads only.
+
+- name: State of the services
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+  loop:
+    - midpoint
+    - "{{ postgresql_service }}"
+  register: disk_space_services
+  check_mode: false
+
+- name: Health of midPoint
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health"
+    return_content: true
+  register: disk_space_health
+  failed_when: false
+  check_mode: false
+
+- name: File systems, the live log and tasks that need a look
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd /
+    live={{ disk_space_live_log }}
+    df -h --output=size,used,avail,pcent,target {{ midpoint_home }} {{ postgresql_data }}
+    if [ -f "$live" ]; then
+      echo "live log: $(du -h --apparent-size "$live" | cut -f1) long, $(du -h "$live" | cut -f1) on disk, last written $(date -r "$live" '+%F %T')"
+    fi
+    if systemctl is-active --quiet {{ postgresql_service }}; then
+      tasks="$(runuser -u postgres -- psql -d {{ midpoint_db_name }} -qAt -F ' | ' \
+        -c "SET search_path TO {{ midpoint_db_user }}, public" \
+        -c "SELECT nameOrig, executionState, resultStatus FROM m_task
+            WHERE executionState = 'SUSPENDED' OR resultStatus IN ('FATAL_ERROR', 'PARTIAL_ERROR') ORDER BY 1 LIMIT 20")"
+      echo "tasks suspended or ended with an error (resume them in Server tasks, or note them in the ticket):"
+      echo "${tasks:-  none}"
+    fi
+  args:
+    executable: /bin/bash
+  register: disk_space_after
+  changed_when: false
+  check_mode: false
+
+- name: Show the state after
+  ansible.builtin.debug:
+    msg: "{{ disk_space_after.stdout_lines + ['midPoint health: ' ~ (disk_space_health.content | default('no answer') | trim)] }}"
+
+- name: Both services run and midPoint answers
+  ansible.builtin.assert:
+    that:
+      - disk_space_services.results | map(attribute='status.ActiveState') | unique | list == ['active']
+      - disk_space_health.status == 200
+      - (disk_space_health.json.status | default('')) == 'UP'
+    fail_msg: >-
+      Something is not running:
+      {{ disk_space_services.results | map(attribute='item')
+         | zip(disk_space_services.results | map(attribute='status.ActiveState')) | map('join', '=') | join(', ') }},
+      midPoint health HTTP {{ disk_space_health.status }}.
+      Stop here and escalate; do not restart midPoint without the customer knowing.
+    quiet: true

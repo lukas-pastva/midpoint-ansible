@@ -1,0 +1,175 @@
+---
+# Free the space taken by midPoint's log files. midPoint keeps running and is not restarted.
+# With --check the plan is shown and nothing changes.
+
+- name: Settings make sense
+  ansible.builtin.assert:
+    that:
+      - disk_space_rotated_action in ['delete', 'compress']
+      - disk_space_rotated_keep_days | int >= 0
+      - disk_space_live_log_keep_lines | int > 0
+    quiet: true
+
+- name: File system of the logs before
+  ansible.builtin.command: df --output=pcent,used,target -BM {{ disk_space_log_dir }}
+  register: disk_space_logs_before
+  changed_when: false
+  check_mode: false
+
+- name: Rotated log files that are old enough
+  ansible.builtin.find:
+    paths: "{{ disk_space_log_dir }}"
+    patterns: "{{ disk_space_rotated_patterns }}"
+    age: "{{ disk_space_rotated_keep_days | int }}d"
+    file_type: file
+  register: disk_space_rotated
+
+# Deleting a file that a process still writes to frees nothing: the name goes, the space stays
+# taken until that process restarts. Such a file is left alone whatever its name is.
+- name: Files in the log directory that a process has open
+  ansible.builtin.shell: |
+    set -o pipefail
+    { find /proc/[0-9]*/fd -lname '{{ disk_space_log_dir }}/*' -printf '%l\n' 2>/dev/null || true; } | sort -u
+  args:
+    executable: /bin/bash
+  register: disk_space_open
+  changed_when: false
+  check_mode: false
+
+- name: The live log
+  ansible.builtin.stat:
+    path: "{{ disk_space_live_log }}"
+    get_checksum: false
+  register: disk_space_live
+
+- name: Directory of the logs
+  ansible.builtin.stat:
+    path: "{{ disk_space_log_dir }}"
+  register: disk_space_log_stat
+
+- name: Place for the saved end of the live log
+  ansible.builtin.stat:
+    path: "{{ disk_space_saved_dir }}"
+  register: disk_space_saved_stat
+
+- name: Decide what goes
+  ansible.builtin.set_fact:
+    disk_space_go: >-
+      {{ disk_space_rotated.files
+         | rejectattr('path', 'in', disk_space_open.stdout_lines + [disk_space_live_log])
+         | rejectattr('path', 'search', '\.gz$' if disk_space_rotated_action == 'compress' else '^$')
+         | sort(attribute='mtime') | list }}
+    disk_space_cut: >-
+      {{ disk_space_live.stat.exists
+         and disk_space_live.stat.size > disk_space_live_log_max_mb | int * 1048576 }}
+
+- name: Show the plan
+  ansible.builtin.debug:
+    msg: "{{ disk_space_plan_head + disk_space_plan_files + disk_space_plan_live }}"
+  vars:
+    disk_space_plan_head:
+      - >-
+        {{ disk_space_logs_before.stdout_lines[-1].split()[2] }} is at
+        {{ disk_space_logs_before.stdout_lines[-1].split()[0] | replace('%', ' %') }}, the aim is under {{ disk_space_target_percent }} %
+      - >-
+        {{ disk_space_rotated_action }} {{ disk_space_go | length }} rotated log files older than
+        {{ disk_space_rotated_keep_days }} days,
+        {{ (disk_space_go | map(attribute='size') | sum / 1048576) | round | int }} MB:
+    disk_space_plan_files: >-
+      {{ disk_space_go | map(attribute='path') | map('basename') | map('regex_replace', '^', '  ') | list }}
+    disk_space_plan_live:
+      - >-
+        live log {{ disk_space_live_log | basename }}:
+        {{ ((disk_space_live.stat.size | default(0)) / 1048576) | round | int }} MB,
+        {{ 'its last ' ~ disk_space_live_log_keep_lines ~ ' lines go to ' ~ disk_space_saved_dir ~ ' and the file is emptied in place'
+           if disk_space_cut | bool
+           else 'left as it is (cut only over ' ~ disk_space_live_log_max_mb ~ ' MB)' }}
+
+- name: Delete the rotated logs
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ disk_space_go }}"
+  loop_control:
+    label: "{{ item.path | basename }} ({{ (item.size / 1048576) | round | int }} MB)"
+  when: disk_space_rotated_action == 'delete'
+
+# gzip needs room for the compressed copy (about a tenth of the file) while the original is
+# still there, and keeps the owner and the time of the file.
+- name: Compress the rotated logs
+  ansible.builtin.command:
+    argv: [gzip, --, "{{ item.path }}"]
+    removes: "{{ item.path }}"
+  loop: "{{ disk_space_go }}"
+  loop_control:
+    label: "{{ item.path | basename }} ({{ (item.size / 1048576) | round | int }} MB)"
+  when: disk_space_rotated_action == 'compress'
+
+- name: The saved end of the live log must land on another file system than the logs
+  ansible.builtin.assert:
+    that:
+      - disk_space_saved_stat.stat.exists
+      - disk_space_saved_stat.stat.isdir
+      - disk_space_saved_stat.stat.dev != disk_space_log_stat.stat.dev
+    fail_msg: >-
+      {{ disk_space_saved_dir }} is missing or is on the same file system as {{ disk_space_log_dir }}.
+      Set disk_space_saved_dir to a directory elsewhere; the live log was not touched.
+    quiet: true
+  when: disk_space_cut | bool
+
+# Never rm: midPoint has the file open. It appends, so after the file is emptied its next
+# message lands at the start. The file is emptied only once the saved copy is written and
+# reads back; lines written between the two commands are lost (a fraction of a second).
+- name: Save the end of the live log, then empty the file in place
+  ansible.builtin.shell: |
+    set -euo pipefail
+    umask 077
+    saved="{{ disk_space_saved_dir }}/midpoint-$(hostname -s)-$(date +%F-%H%M%S).log.gz"
+    tail -n {{ disk_space_live_log_keep_lines | int }} "{{ disk_space_live_log }}" | gzip > "$saved"
+    gzip -t "$saved"
+    test -s "$saved"
+    truncate -s 0 "{{ disk_space_live_log }}"
+    echo "$saved"
+  args:
+    executable: /bin/bash
+  register: disk_space_saved
+  changed_when: true
+  when: disk_space_cut | bool
+
+- name: File system of the logs after
+  ansible.builtin.command: df --output=pcent,used,target -BM {{ disk_space_log_dir }}
+  register: disk_space_logs_after
+  changed_when: false
+  check_mode: false
+
+- name: Check that everything works
+  ansible.builtin.import_tasks: verify.yml
+
+- name: Result, for the ticket
+  ansible.builtin.debug:
+    msg: "{{ disk_space_result | select | list }}"
+  vars:
+    disk_space_was: "{{ disk_space_logs_before.stdout_lines[-1].split() }}"
+    disk_space_is: "{{ disk_space_logs_after.stdout_lines[-1].split() }}"
+    disk_space_result:
+      - "{{ 'CHECK MODE: nothing was changed, this is what a real run would do.' if ansible_check_mode else '' }}"
+      - >-
+        {{ disk_space_was[2] }}: {{ disk_space_was[0] | replace('%', ' %') }} ({{ disk_space_was[1] }}) before,
+        {{ disk_space_is[0] | replace('%', ' %') }} ({{ disk_space_is[1] }}) after
+      - >-
+        rotated logs older than {{ disk_space_rotated_keep_days }} days, {{ disk_space_rotated_action }}:
+        {{ disk_space_go | length }} files, {{ (disk_space_go | map(attribute='size') | sum / 1048576) | round | int }} MB
+      - >-
+        {{ 'live log: not touched' if not disk_space_cut | bool
+           else 'live log: ' ~ ((disk_space_live.stat.size / 1048576) | round | int)
+                ~ ' MB, would be emptied in place after its last '
+                ~ disk_space_live_log_keep_lines ~ ' lines are saved to ' ~ disk_space_saved_dir if ansible_check_mode
+           else 'live log: was ' ~ ((disk_space_live.stat.size / 1048576) | round | int) ~ ' MB, its last '
+                ~ disk_space_live_log_keep_lines ~ ' lines are in ' ~ disk_space_saved.stdout
+                ~ ' (attach it to the ticket), the file was emptied in place' }}
+      - >-
+        {{ 'Still at or over ' ~ disk_space_target_percent ~ ' %. Next: run again with -e disk_space_rotated_keep_days=1;'
+           ~ ' look at the heap dumps, exports and traces in disk-report.yml; or have the volume grown.'
+           if (disk_space_is[0] | replace('%', '') | int) >= (disk_space_target_percent | int) and not ansible_check_mode
+           else '' }}
+      - "Before the ticket is closed: find out why the logs grew (levels and components in disk-report.yml)."

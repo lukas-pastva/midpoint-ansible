@@ -1,0 +1,18 @@
+---
+# The file system of the midPoint home is filling up with logs. Rotated log files older than
+# a few days are deleted (or compressed) and a huge live log is cut after its newest lines
+# are saved elsewhere. midPoint keeps running.
+#
+#   ansible-playbook disk-free-logs.yml --check        # what would it do
+#   ansible-playbook disk-free-logs.yml
+#   ansible-playbook disk-free-logs.yml -e disk_space_rotated_keep_days=1
+#   ansible-playbook disk-free-logs.yml -e disk_space_rotated_action=compress
+- name: Free the space taken by midPoint logs
+  hosts: midpoint
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Logs
+      ansible.builtin.include_role:
+        name: disk_space
+        tasks_from: logs

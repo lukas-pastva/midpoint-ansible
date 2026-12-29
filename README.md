@@ -510,7 +510,8 @@ Not tested there: a restore onto a second server with midPoint started on the re
 of old backups after the retention, the limit on unsent log (`backup_archive_queue_max`), a
 database of a real size (the timings above are for 164 MB), an S3 service of another provider
 and host-style addressing, a share that is really mounted from elsewhere, a keystore with a
-changed password, and the timers firing by themselves (they were a day old at most).
+changed password, and the nightly and weekly timers firing by themselves (they were set up the
+same day).
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint

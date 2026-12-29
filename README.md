@@ -266,7 +266,7 @@ midpoint-restore-test --clean                            # stop it and remove it
 
 Four timers do the regular work: `midpoint-backup-full`, `midpoint-backup-diff`,
 `midpoint-restore-test` and `midpoint-backup-metrics`. None of the first three playbooks needs a
-secret, so they run from AWX or Ascender as they are.
+secret, so they run from Ascender as they are.
 
 ### Watching them
 
@@ -408,7 +408,7 @@ Two things on a midPoint server grow all the time and cause nearly every "disk f
 its log files, and the audit records in the database. The usual runbook for a disk usage alert
 is: find out which file system is full, free space in the logs or in the audit data, check that
 everything works, then find the cause. Three playbooks do the first three steps and collect the
-facts for the fourth. They can be run by hand, or as jobs in AWX or Ascender with an approval
+facts for the fourth. They can be run by hand, or as jobs in Ascender with an approval
 in front of the two that change something.
 
 | Playbook | What it does | Changes |
@@ -465,7 +465,7 @@ The settings are in `ansible/roles/disk_space/defaults/main.yml`; the ones chang
 | `disk_space_audit_export_dir` | not set | export the events there first; another file system than the database, writable for `midpoint` |
 | `disk_space_target_percent` | `70` | under this a file system counts as fine again |
 
-### From AWX or Ascender
+### From Ascender
 
 The same three playbooks run as jobs, with nothing changed in the repository:
 
@@ -593,9 +593,8 @@ for the compressed copy), a database file system anywhere near full, the stop on
 space, audit tables of a real size (the batch size and pause are the runbook's, the timing on
 hundreds of millions of rows is not known), partitioned audit tables (there dropping a partition
 is the way), and a database on a host of its own. In Ascender: the workflow for audit beyond its
-plan, the time-out of an approval, a login other than `root`, and AWX itself (Ascender is a fork
-of it), and approving by hand in the web interface (a job was started there; the approvals were
-given through the API).
+plan, the time-out of an approval, a login other than `root`, and approving by hand in the web
+interface (a job was started there; the approvals were given through the API).
 
 The backups, on the same server on 29 December 2026, with midPoint running: pgBackRest 2.60.2,
 restic 0.20.0, a database of 164 MB. First with the repository in a directory on the server (a

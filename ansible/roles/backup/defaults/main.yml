@@ -41,7 +41,7 @@ backup_download_dir: /opt/backup-dist
 # file system than the database and the midPoint home, so that a test cannot fill them.
 backup_restore_test_dir: /var/lib/midpoint-restore-test
 backup_restore_test_port: 5433
-# when (empty: no timer, run it yourself or from AWX)
+# when (empty: no timer, run it yourself or from Ascender)
 backup_restore_test_calendar: "Mon *-*-* 03:30:00"
 # the test fails when the restored database ends more than this many seconds before the test
 # began: the log is not arriving in the bucket as often as backup_archive_timeout promises

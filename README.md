@@ -483,8 +483,9 @@ of it), and approving by hand in the web interface (a job was started there; the
 given through the API).
 
 The backups, on the same server on 29 December 2026, with midPoint running: pgBackRest 2.60.2,
-restic 0.20.0, a database of 164 MB, the repository in a directory on the server (a stand-in for
-a mounted share).
+restic 0.20.0, a database of 164 MB. First with the repository in a directory on the server (a
+stand-in for a mounted share), where things could be broken on purpose, then in an S3 bucket in
+another location than the server (Hetzner Object Storage, path-style addressing).
 
 | What | Result |
 |---|---|
@@ -500,12 +501,16 @@ a mounted share).
 | The repository gone | directory moved away: the backup unit failed, both `midpoint_backup_repository_up` went to 0, PostgreSQL counted failed shipments and kept the segment; directory back: the segment was shipped within a minute, by itself |
 | Guards of the restore test | refused: a working directory on the file system of the database, a path that does not look like its own, a moment in the future |
 | Metrics | 17 series arrived in the Prometheus that already receives this server, under the same `instance` |
+| The log not shipped, for real | `archive_command` made to fail for 45 minutes: after 35 minutes seven segments waited and the restore test failed with "the newest change in the restored database is 38 min older than the start of the test (limit 30 min)". `MidpointBackupLogNotShipped` fired 37 minutes after the stop, `MidpointBackupRestoreTestFailed` five minutes after the failed test; both arrived by e-mail. Put back: the seven segments were shipped within a minute and a half, the test passed, both alerts resolved |
+| Moved to the S3 bucket | one run of the playbook with the keys in its environment: both repositories created in the bucket, first full backup and snapshot made, PostgreSQL not restarted again; a second run changes nothing |
+| Restore test from the bucket | passed in 15 seconds: backup fetched and verified in 4, the database open in 8, keystore fetched and matched |
+| As jobs in Ascender 25.7.3 | the report, a differential backup and the restore test, each from its own template, without any secret given to Ascender |
 
-Not tested there: an S3 bucket (the role's other kind of repository; the settings are written
-from the documentation of the two tools), a restore onto a second server with midPoint started on
-the result, the expiry of old backups after the retention, the limit on unsent log
-(`backup_archive_queue_max`), a database of a real size (the timings above are for 164 MB), a
-keystore with a changed password, and a midPoint that stores its objects as XML.
+Not tested there: a restore onto a second server with midPoint started on the result, the expiry
+of old backups after the retention, the limit on unsent log (`backup_archive_queue_max`), a
+database of a real size (the timings above are for 164 MB), an S3 service of another provider
+and host-style addressing, a share that is really mounted from elsewhere, a keystore with a
+changed password, and the timers firing by themselves (they were a day old at most).
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint

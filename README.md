@@ -228,6 +228,25 @@ The settings are in `ansible/roles/disk_space/defaults/main.yml`; the ones chang
 | `disk_space_audit_export_dir` | not set | export the events there first; another file system than the database, writable for `midpoint` |
 | `disk_space_target_percent` | `70` | under this a file system counts as fine again |
 
+### From AWX or Ascender
+
+The same three playbooks run as jobs, with nothing changed in the repository:
+
+- **Project:** this repository. The playbooks show up as `ansible/disk-report.yml` and so on;
+  the role and `group_vars` are found because they sit next to them. `ansible/ansible.cfg` is
+  not read there (a job starts in the root of the repository) and nothing in it is needed.
+- **Inventory:** a group `midpoint` with the server in it and the variables of `inventory.yml`,
+  without the path of the key.
+- **Credential:** a Machine credential with the SSH key of `root`.
+- **Job templates:** one for each playbook. The two that change something prompt for the job
+  type, so *Check* gives the plan, and for variables (`disk_space_…`).
+- **A workflow** for each of the two: the job as *Check* → an approval → the job as *Run*.
+  Whoever approves reads the plan in the output of the first step. Variables given when the
+  workflow starts reach both jobs. A plan that fails (nothing old enough to delete, a guard that
+  refuses) ends the workflow before anybody is asked.
+
+The stock execution environment is enough: the playbooks use `ansible.builtin` only.
+
 ## Passwords
 
 Nothing secret is in this repository, and the playbook keeps secrets on the server.
@@ -313,6 +332,7 @@ The three disk playbooks, on the same server and the same day, with midPoint run
 | Database after | the 480 000 deltas and 240 000 references of those events gone with them, no orphans; the 20 000 events inside the retention and the 404 real ones untouched; audit tables 761 MB before and after, as described above |
 | Guards | refused: a server where the biggest table is not audit; a cut-off inside the retention; a second run with nothing old left (ends with whom to ask); PostgreSQL stopped. A run whose export file could not be found stopped before deleting anything |
 | PostgreSQL stopped for a few seconds | midPoint logged warnings from its connection pool and answered `UP` again as soon as the database was back, without a restart |
+| As jobs in Ascender 25.7.3 | from a Kubernetes cluster elsewhere, with its stock execution environment (ansible-core 2.16): the report ran; the workflow for logs showed the plan (one made-up file of 200 MB, nothing changed), waited, and after the approval deleted the file (10 % → 3 %); a denied approval left the file where it was; a variable given at the start (`disk_space_rotated_keep_days`) showed in the plan; the workflow for audit, with nothing old on the server, stopped at its plan and asked nobody |
 
 The old logs and audit records of that test were made up for it (files with the names midPoint's
 default log configuration produces, events marked as synthetic) and removed afterwards.
@@ -321,7 +341,9 @@ Not tested there: a file system that is really full (77 % was the most; compress
 for the compressed copy), a database file system anywhere near full, the stop on falling free
 space, audit tables of a real size (the batch size and pause are the runbook's, the timing on
 hundreds of millions of rows is not known), partitioned audit tables (there dropping a partition
-is the way), and a database on a host of its own.
+is the way), and a database on a host of its own. In Ascender: the workflow for audit beyond its
+plan, the time-out of an approval, a login other than `root`, and AWX itself (Ascender is a fork
+of it; the jobs were started and approved through the API, not by hand in the web interface).
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint

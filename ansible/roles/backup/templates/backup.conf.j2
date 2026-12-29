@@ -1,13 +1,18 @@
 # {{ ansible_managed }}
-# Read by the scripts midpoint-backup, midpoint-backup-metrics, midpoint-restore-test and
-# midpoint-restic. No secrets in here.
+# Read by the scripts midpoint-backup, midpoint-backup-metrics, midpoint-restore-test,
+# midpoint-restore and midpoint-restic. No secrets in here.
 STANZA={{ backup_stanza | quote }}
+# 1: this server only reads the repository (see backup_read_only)
+REPOSITORY_READ_ONLY={{ 1 if backup_read_only | bool else 0 }}
 PGDATA={{ postgresql_data | quote }}
 PGBIN={{ postgresql_bin | quote }}
 PGPORT=5432
+PG_SERVICE={{ postgresql_service | quote }}
 DB_NAME={{ midpoint_db_name | quote }}
 DB_SCHEMA={{ midpoint_db_user | quote }}
 MIDPOINT_HOME={{ midpoint_home | quote }}
+MIDPOINT_USER={{ midpoint_user | quote }}
+MIDPOINT_SERVICE=midpoint
 JAVA={{ (midpoint_java_home ~ '/bin/java') | quote }}
 RETENTION_DAYS={{ backup_retention_days | int }}
 HOME_EXCLUDE={{ backup_home_exclude | join(' ') | quote }}

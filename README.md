@@ -22,6 +22,8 @@ automated against it.
 | Optional | a TLS proxy on port 8443 for one named caller, for example a reverse proxy or an ingress somewhere else (see *Behind a reverse proxy*) |
 | Optional | monitoring: metrics of midPoint and of the server, pushed to a Prometheus elsewhere (see *Monitoring*) |
 | Optional | backups: the database with pgBackRest, restorable to any moment, and the midPoint home with restic, both encrypted, to an S3 bucket or a mounted share, with a restore test that runs every week (see *Backups*) |
+| For the day the server is lost | `restore.yml`: a new server, installed by the same playbook, gets the database and the midPoint home back from the backups and starts midPoint on them. Also the way to a copy for a rehearsal (see *Restoring onto another server*) |
+| For a new release | `upgrade.yml`: a maintenance release of midPoint, with ninja and in the order of the upgrade guide, checked before and after (see *Upgrading midPoint*) |
 | For the day a disk fills up | three playbooks: a report that changes nothing, one that frees space taken by logs, one that deletes audit records older than the retention (see *When a disk fills up*) |
 
 ```text
@@ -34,7 +36,8 @@ automated against it.
 
 ```text
 infra/      OpenTofu for Hetzner Cloud: server, data volume, firewall; writes ansible/inventory.yml
-ansible/    site.yml and six roles that install; playbooks for a disk that is filling up and for the backups
+ansible/    site.yml and six roles that install; playbooks for a disk that is filling up, for the backups,
+            for a restore onto another server (restore.yml) and for an upgrade of midPoint (upgrade.yml)
   roles/storage       volume group, logical volumes, XFS, mounts
   roles/postgresql    PostgreSQL server
   roles/midpoint      Java, the distribution, database and schema, config.xml, systemd unit
@@ -201,6 +204,9 @@ backup_s3_region: fsn1
 # backup_directory: /mnt/backup                    # for "directory": a share mounted from elsewhere
 ```
 
+(`backup_read_only: true` is for a server that restores from these backups and must not write
+into them; see *Restoring onto another server*)
+
 and give the secrets in the environment of one run; later runs need nothing:
 
 ```sh
@@ -255,10 +261,11 @@ midpoint-restore-test --clean                            # stop it and remove it
 | `backup-report.yml` | `midpoint-backup-report` | which backups there are and how old, whether the log keeps arriving, the last restore test, the next runs. Changes nothing |
 | `backup-now.yml` | `midpoint-backup full\|diff\|incr` | a backup now: before an upgrade, before a risky change, after the keystore changed |
 | `backup-restore-test.yml` | `midpoint-restore-test` | the restore test, now |
+| `restore.yml` | `midpoint-restore --plan \| --onto NAME` | the database and the midPoint home back from the backups, on a server that only reads them (see *Restoring onto another server*) |
 | | `midpoint-restic ...` | restic with this server's repository and keys, for a person |
 
 Four timers do the regular work: `midpoint-backup-full`, `midpoint-backup-diff`,
-`midpoint-restore-test` and `midpoint-backup-metrics`. None of the three playbooks needs a
+`midpoint-restore-test` and `midpoint-backup-metrics`. None of the first three playbooks needs a
 secret, so they run from AWX or Ascender as they are.
 
 ### Watching them
@@ -279,13 +286,121 @@ drops the unsent log instead of letting it fill the file system and stop the dat
 stays up, restoring to a moment inside the gap is lost, and the next backup starts a new
 unbroken stretch.
 
-### Restoring for real
+### Restoring onto another server
 
-Not a playbook yet, and not rehearsed on a second server (see *Tested*). On a server installed
-by this playbook with the same settings and secrets, in this order: stop midPoint, stop
-PostgreSQL, `pgbackrest --stanza=midpoint --delta restore` (add `--type=time --target=...` for a
-moment), `midpoint-restic restore latest --tag midpoint-home --target /` for the keystore, `config.xml` and the
-database password, start PostgreSQL and wait until it has replayed the log, start midPoint.
+`restore.yml` puts the database and the midPoint home back from the backups and starts midPoint
+on them. It is for a server that `site.yml` has just installed: the one that stands in for a
+lost server, or a copy next to the original, to rehearse the restore or an upgrade on real data.
+
+The server it restores onto **only reads the repository**:
+
+- `backup_read_only: true`, with `backup_enabled` and the same `backup_*` settings and secrets
+  as the original, installs the tools and nothing else: no shipping of the log, no timers, no
+  backup. `midpoint-backup` refuses to run there, and `midpoint-restic` allows only the commands
+  that read and leaves no lock behind.
+- The restored PostgreSQL is told twice not to ship its log (pgBackRest writes it, and the
+  script overwrites the setting that came along from the original) and is stopped at once if
+  it comes up otherwise. Two servers that write their history into one repository leave it
+  with two, and a later restore could follow the wrong one.
+- `midpoint_scheduler_initially_stopped: true` starts midPoint with its task scheduler stopped,
+  so that a copy does not run the reconciliations of the original against the same systems.
+  Start it under *Server tasks > Nodes* when the server is to take over. It does not stop a
+  person who logs in: a copy holds the same accounts and the same passwords of resources.
+
+```sh
+# a second server with OpenTofu: a workspace and an inventory file of its own
+cd infra
+tofu workspace new copy
+tofu apply -var-file=copy.tfvars     # name, inventory_file = "../ansible/inventory-copy.yml",
+                                     # ansible_vars with the backup_* settings and backup_read_only = true
+tofu workspace select default
+cd ../ansible
+ansible-playbook -i inventory-copy.yml site.yml          # with the backup secrets in the environment, once
+ansible-playbook -i inventory-copy.yml restore.yml -l midpoint-copy --check     # what would be restored
+ansible-playbook -i inventory-copy.yml restore.yml -l midpoint-copy -e restore_onto=midpoint-copy
+```
+
+What the playbook does:
+
+1. It shows the plan: which backup and which snapshot, what is on the server now, whether there
+   is room. With `--check` that is all.
+2. It wants the name of the server once more (`restore_onto`), and a server that does not ship
+   a log of its own. Then midPoint and PostgreSQL are stopped, the database directory is moved
+   aside (kept as `data.before-restore-<time>`; `-e restore_keep_old=false` drops it) and
+   pgBackRest restores into its place. PostgreSQL replays the log and has to open with
+   midPoint's data in it.
+3. The midPoint home comes from the restic snapshot: the keystore, `config.xml`, the database
+   password and what else it holds. The three that were on the server are kept in a tar file
+   in `/root`. Then two questions: does the restored database accept midPoint's login with the
+   restored password file, and does the keystore hold every key the database names.
+4. `config.xml` is written for this server, midPoint is started and has to answer. The run ends
+   with the services, the health, whether the database ships a log (it must not), the state of
+   the scheduler and the errors in midPoint's log since the start.
+
+For the database as it was at a moment, add `-e 'restore_time="2026-12-29 12:50:00"'` (the
+server's time zone). The midPoint home then comes from the newest snapshot that is not younger
+than that moment.
+
+**Not automated: making the restored server the owner of the backups.** When the original is
+gone for good, the clean way is a new repository (another bucket or folder) and the old one
+kept as history: PostgreSQL has to forget the `archive_mode = off` that the restore wrote
+(`ALTER SYSTEM RESET archive_mode`), then `backup_read_only: false` with the new destination
+and `site.yml`. Switching `backup_read_only` off against the old repository would work too,
+because the restored database is a physical copy and the repository takes it for the same
+server. That is the very danger while the original lives. Neither was rehearsed here.
+
+## Upgrading midPoint
+
+`upgrade.yml` takes one server from one maintenance release to a newer one (4.11.2 to 4.11.3),
+with ninja and in the order of the
+[upgrade guide](https://docs.evolveum.com/midpoint/reference/upgrade/upgrade-guide/):
+
+1. The ninja of the **installed** release checks what is there, while midPoint runs: every node
+   on one version, the schema of the database the one that release expects
+   (`pre-upgrade-check`), nothing deprecated or removed in the objects (`verify`; its report
+   stays in `/var/tmp/midpoint-upgrade-<release>/`).
+2. The new distribution is downloaded and unpacked beside the installation, and has to answer
+   as the release that was asked for.
+3. midPoint is stopped. A server that owns its backups makes one now.
+4. The ninja of the **new** release runs the upgrade scripts of the repository and of the audit
+   (`run-sql --upgrade`; they add only what is missing) and replaces the installation
+   (`upgrade-installation`, with the replaced files kept). The new start script writes the
+   systemd unit again.
+5. The initial objects of the new release are merged in (`initial-objects`, a dry run first),
+   midPoint is started and has to answer, and `pre-upgrade-check` of the new ninja has to pass:
+   the node now reports the new version, and the schema is the one the new release expects.
+
+```sh
+ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_only_check=true    # steps 1 and 2
+ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_host=midpoint-copy
+```
+
+Rehearse it on a copy first: that is what `restore.yml` is for. Afterwards set
+`midpoint_version` for the server to the new release, so that `site.yml` describes what is
+installed (`site.yml` itself never upgrades: it unpacks the distribution only where there is none).
+
+Worth knowing, all of it found by doing it:
+
+- **`pre-upgrade-check` belongs to the installed release.** The one of 4.11.3 refuses a
+  repository whose node reports 4.11.2 ("versions [4.11.2] that doesn't match supported version
+  for upgrade (4.11.3)"): it asks whether a server is ready to *leave* its release. So the
+  check is made before by the old ninja and after by the new one.
+- **`upgrade-installation` stops half way at a directory that is not midPoint's own**, after it
+  has replaced the jars. The archive of the distribution leaves one behind: tar makes
+  `doc/samples` as root, because the archive does not list it. The midpoint role now gives the
+  whole installation to midPoint, and the playbook does it again before this step.
+- **A run that fails after step 3 began can be started again** with the same arguments. It
+  goes on from step 3 (every step from there can be repeated) and midPoint stays stopped until
+  it gets through.
+- **The way back.** ninja keeps the installation it replaced in `/opt/midpoint/.backup-<number>`
+  (about 260 MB each time; remove it when the upgrade is accepted). Stop midPoint, copy its
+  content, all but the empty `var`, back over `/opt/midpoint` and run `site.yml` with the old
+  `midpoint_version`. When
+  the release changed the schema of the database, the database has to go back as well, to the
+  moment before the upgrade: that is what the backup of step 3 and the log are for.
+- **Another feature release** (4.11 to 4.12) is refused unless the run says
+  `upgrade_feature_release=true`. The guide asks for more there: be on the last maintenance
+  release first, read what was removed, act on the report of `verify`.
 
 ## When a disk fills up
 
@@ -424,10 +539,10 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
 
 A certificate from a public authority and publishing midPoint to the internet directly (the
 proxy role is meant for one caller that is given the certificate), telling midPoint about
-`X-Forwarded-*` headers, a playbook for a full restore onto a new server (the steps are under
-*Restoring for real*), a bucket that even a compromised server cannot empty (versioning or an
-object lock on the bucket), upgrades of midPoint or PostgreSQL (the playbook installs, it does
-not migrate), more than one midPoint node, tuning of PostgreSQL.
+`X-Forwarded-*` headers, making a restored server the owner of the backups (see *Restoring onto
+another server*), a bucket that even a compromised server cannot empty (versioning or an
+object lock on the bucket), an upgrade of midPoint to another feature release or of several
+nodes, upgrades of PostgreSQL, more than one midPoint node, tuning of PostgreSQL.
 
 ## Tested
 
@@ -506,12 +621,49 @@ another location than the server (Hetzner Object Storage, path-style addressing)
 | Restore test from the bucket | passed in 15 seconds: backup fetched and verified in 4, the database open in 8, keystore fetched and matched |
 | As jobs in Ascender 25.7.3 | the report, a differential backup and the restore test, each from its own template, without any secret given to Ascender |
 
-Not tested there: a restore onto a second server with midPoint started on the result, the expiry
+Not tested there: the expiry
 of old backups after the retention, the limit on unsent log (`backup_archive_queue_max`), a
 database of a real size (the timings above are for 164 MB), an S3 service of another provider
 and host-style addressing, a share that is really mounted from elsewhere, a keystore with a
 changed password, and the nightly and weekly timers firing by themselves (they were set up the
 same day).
+
+A restore onto a second server and an upgrade on it, on 29 December 2026. The second server
+(same type, another address, created by OpenTofu in a workspace of its own) was installed by
+`site.yml` as a server that only reads the bucket, with the backup secrets taken from a
+password manager into the environment of that one run. The first server kept running
+throughout. The second one was deleted afterwards.
+
+| What | Result |
+|---|---|
+| `restore.yml` on the new server | 1 minute 55 seconds for the playbook; in it the restore itself 22 seconds (164 MB of database fetched and checked in 9, open in 16) and midPoint's start about a minute. 208 objects, 2 users, the schema number of the original |
+| How fresh | the newest change in the restored database was 4 minutes 31 seconds older than the start of the restore the first time, 53 seconds the second time (the log is shipped every five minutes or sooner) |
+| midPoint on the result | health `UP`, task scheduler not started ("Scheduler was not started because of system configuration 'schedulerInitiallyStopped' setting"), no `ERROR` in its log |
+| Can it read what it stored encrypted | the passwords of the users are stored encrypted, not hashed. A user of the original logged in over REST on the copy with its password from the original (piped from server to server, never displayed): HTTP 200; with a wrong password: 401 |
+| The copy and the repository | the copy on timeline 2, `archive_mode` off, nothing archived, no timer on; `midpoint-backup` and `midpoint-restic backup` refused there |
+| The original and the repository | same midPoint process as before, the repository still held timeline 1 only and no history file, the same two backups and two snapshots, no lock left; its log kept arriving during all of it |
+| Restore to a moment | asked for 12:50:00: the newest change in the result was from 12:49:59, midPoint started on it. A moment before the oldest backup: refused in the plan, nothing changed |
+| Guards of the restore | `--check` shows the plan and changes nothing; without `restore_onto` nothing is touched |
+| A second restore over the first | the same result; the replaced database kept beside the new one, or not with `restore_keep_old=false` |
+| `upgrade.yml` on the restored copy, 4.11.2 to 4.11.3 | 3 minutes 24 seconds for the playbook, midPoint down for 2 minutes 3 seconds (53 seconds of it its own start). Schema numbers 67 and 16 before and after (this release changes none), 198 initial objects compared and none changed, the node reports 4.11.3, no `ERROR`, the login above still works. A second run: "nothing to upgrade", no change |
+| Checks only | `upgrade_only_check=true`: both checks passed (208 objects verified, nothing critical), the new distribution unpacked beside, midPoint not touched |
+| Guards of the upgrade | refused, with nothing changed: no server named, an older release, another feature release |
+| A failure half way, for real | on a fresh installation ninja stopped while replacing the files, at the directory tar had made as root: jars already replaced, midPoint stopped. With the cause fixed, a second run went on from step 3 and finished (the note that an upgrade was under way was written by hand that time: the playbook learned to write it from this very failure) |
+| The way back | on that fresh installation: the 4.11.2 files copied back from the directory ninja kept, `site.yml`: midPoint answered as 4.11.2 again, its `pre-upgrade-check` passed, no `ERROR` |
+
+Two more mistakes of the first draft were found by this rehearsal and are fixed: restic puts
+back the owner of every directory on the way to what it restores, and the midPoint user had
+another number on the new server, so the installation directory ended up belonging to nobody
+(the home is now fetched into a directory of its own and moved into place); and the
+`pre-upgrade-check` of the new release was run against the old installation, which it refuses.
+
+Not tested there: making the restored server the owner of the backups, the refusal of
+`midpoint-restore` on a server that ships its own log (the guard is in the script and in the
+playbook; neither was run against such a server), the backup that
+`upgrade.yml` makes on a server that owns its backups (the copy only reads them), a release that
+changes the schema of the database or merges initial objects, another feature release, an
+upgrade of the first server itself (it still runs 4.11.2), the way back with a restored
+database, and a database of a real size.
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint

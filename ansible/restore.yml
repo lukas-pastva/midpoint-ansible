@@ -1,0 +1,154 @@
+---
+# Puts the database and the midPoint home of a server back from the backups, and starts
+# midPoint on them: onto a new server that stands in for a lost one, or onto a copy next to the
+# original (a rehearsal of the restore, or of an upgrade on real data).
+#
+# The server is installed by site.yml first, with backup_read_only: true, so that it reads the
+# repository and never writes to it. What is on it is replaced (the database that was there is
+# kept beside the new one). With midpoint_scheduler_initially_stopped: true the restored
+# midPoint runs no task by itself - set it for a copy of a server that still runs.
+#
+#   ansible-playbook restore.yml -l midpoint-copy --check                    # what would be restored; changes nothing
+#   ansible-playbook restore.yml -l midpoint-copy -e restore_onto=midpoint-copy
+#   ansible-playbook restore.yml -l midpoint-copy -e restore_onto=midpoint-copy -e 'restore_time="2026-12-29 14:00"'
+- name: Restore a midPoint server from its backups
+  hosts: midpoint
+  become: true
+  vars:
+    # the database as it was at this moment (the server's time zone); empty: as fresh as the shipped log allows
+    restore_time: ""
+    # keep the database directory that is replaced, beside the new one
+    restore_keep_old: true
+    restore_timeout: 14400
+  tasks:
+    - name: Is this server set up to read the backups
+      ansible.builtin.stat:
+        path: /usr/local/sbin/midpoint-restore
+      register: restore_script
+
+    - name: It has to be
+      ansible.builtin.assert:
+        that: restore_script.stat.exists
+        fail_msg: "No backup tools on {{ inventory_hostname }}: run site.yml for it first, with backup_enabled and backup_read_only."
+        quiet: true
+
+    - name: What would be restored, and what replaced
+      ansible.builtin.command:
+        argv: "{{ ['/usr/local/sbin/midpoint-restore', '--plan'] + (['--time', restore_time] if restore_time | length > 0 else []) }}"
+      register: restore_plan
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ restore_plan.stdout_lines + restore_plan.stderr_lines }}"
+
+    - name: The repository can give what is asked for
+      ansible.builtin.assert:
+        that: restore_plan.rc == 0
+        fail_msg: "Nothing was changed; see above."
+        quiet: true
+
+    - name: In check mode this is all
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode
+
+    # Two answers are wanted before anything is replaced: the name of the server, typed once
+    # more, and a server that cannot write into the repository it restores from.
+    - name: The server is named, and it only reads the repository
+      ansible.builtin.assert:
+        that:
+          - restore_onto is defined
+          - restore_onto == inventory_hostname
+          - backup_read_only | default(false) | bool
+        fail_msg: >-
+          Nothing was changed. Say which server is to be replaced by its backups: -e restore_onto={{ inventory_hostname }}
+          (and limit the run to it with -l). The server has to be one with backup_read_only: true.
+        quiet: true
+
+    - name: Restore the database and the midPoint home
+      ansible.builtin.command:
+        argv: >-
+          {{ ['/usr/local/sbin/midpoint-restore', '--onto', ansible_facts.hostname]
+             + (['--time', restore_time] if restore_time | length > 0 else [])
+             + ([] if restore_keep_old | bool else ['--drop-old']) }}
+      async: "{{ restore_timeout }}"
+      poll: 10
+      register: restore_run
+      changed_when: true
+      failed_when: false
+
+    - name: Show what it did
+      ansible.builtin.debug:
+        msg: "{{ restore_run.stdout_lines | default([]) + restore_run.stderr_lines | default([]) }}"
+
+    - name: The restore went through
+      ansible.builtin.assert:
+        that: restore_run.rc == 0
+        fail_msg: "The restore failed (exit code {{ restore_run.rc }}); see above. midPoint was left stopped."
+        quiet: true
+
+    # The restored home brought the config.xml of the server it was backed up on.
+    - name: The config.xml of this server
+      ansible.builtin.include_role:
+        name: midpoint
+        tasks_from: config
+
+    # a changed config.xml asks for a restart of midPoint, which is its start here
+    - name: Apply the configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Run midPoint on the restored database
+      ansible.builtin.systemd_service:
+        name: midpoint
+        state: started
+
+    - name: Wait until midPoint answers
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health"
+        return_content: true
+      register: restore_health
+      until: restore_health.status == 200 and (restore_health.json.status | default('')) == 'UP'
+      retries: 60
+      delay: 10
+
+    - name: What the restored server looks like
+      ansible.builtin.shell: |
+        set -o pipefail
+        log={{ midpoint_home }}/log/midpoint.log
+        echo "--- services"
+        systemctl is-active midpoint {{ postgresql_service }} | paste -sd' '
+        echo "--- midPoint health"
+        curl -s http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health
+        echo
+        echo "--- the database"
+        runuser -u postgres -- psql -d {{ midpoint_db_name }} -qAtX -c "
+          select 'ships its log: ' || current_setting('archive_mode')
+          union all select 'objects: ' || count(*) from {{ midpoint_db_user }}.m_object
+          union all select 'schema change number: ' || value from {{ midpoint_db_user }}.m_global_metadata where name = 'schemaChangeNumber'"
+        echo "--- backup timers that are switched on (none is right)"
+        { systemctl list-unit-files --state=enabled --no-legend 'midpoint-backup*' 'midpoint-restore-test*' || true; } | awk '{ print $1 }'
+        echo "--- task scheduler"
+        grep -a 'Scheduler was not started' "$log" | tail -n 1 | cut -c1-240 | grep . || echo "started: the tasks of the restored repository run"
+        echo "--- midPoint log since the start: $(grep -c ' ERROR ' "$log" || true) lines with ERROR"
+        grep ' ERROR ' "$log" | cut -c1-240 | head -n 10 || true
+      args:
+        executable: /bin/bash
+        chdir: /
+      register: restore_state
+      changed_when: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ restore_state.stdout_lines }}"
+
+    - name: The restored database ships no log and no backup timer is on
+      ansible.builtin.assert:
+        that:
+          - "'ships its log: off' in restore_state.stdout"
+          - "'.timer' not in restore_state.stdout"
+        fail_msg: >-
+          This server restored from a repository it must not write into, and it is set up to write. Stop
+          PostgreSQL on it and look at the repository before the next backup of the original.
+        quiet: true

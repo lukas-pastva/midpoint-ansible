@@ -1,0 +1,13 @@
+---
+# The archive of the distribution does not list every directory it holds, and tar makes the
+# ones it does not list as root. midPoint never needs to write there, but ninja does when it
+# replaces the installation during an upgrade, and it stops half way at the first directory
+# that is not its own. Also used by upgrade.yml.
+# -xdev: the home is a file system of its own and is looked after elsewhere.
+- name: The whole installation belongs to midPoint
+  ansible.builtin.command: >-
+    find {{ midpoint_install_dir }} -xdev
+    ( ! -user {{ midpoint_user }} -o ! -group {{ midpoint_user }} )
+    -print -exec chown -h {{ midpoint_user }}:{{ midpoint_user }} {} +
+  register: midpoint_owner
+  changed_when: midpoint_owner.stdout | length > 0

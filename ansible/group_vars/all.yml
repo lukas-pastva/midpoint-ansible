@@ -12,6 +12,10 @@ midpoint_java_home: "/usr/lib/jvm/jre-{{ midpoint_java_version }}-openjdk"
 # the distribution's own defaults are 2048M and 4096M
 midpoint_mem_init: 1g
 midpoint_mem_max: 2g
+# true: midPoint starts with its task scheduler stopped, so no task (reconciliation, live
+# synchronization, clean-up) runs until somebody starts the scheduler in the administration
+# (Server tasks > Nodes). For a copy restored from the backups of a server that still runs.
+midpoint_scheduler_initially_stopped: false
 
 # PostgreSQL (packages of the PostgreSQL project, as the midPoint documentation suggests)
 postgresql_version: 16

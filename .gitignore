@@ -3,6 +3,9 @@ infra/.terraform/
 infra/*.tfstate
 infra/*.tfstate.*
 infra/terraform.tfvars
+infra/*.auto.tfvars
+infra/restore.tfvars
+infra/terraform.tfstate.d/
 infra/.terraform.tfstate.lock.info
 # saved plans can hold the same values as the state
 infra/*.bin
@@ -10,6 +13,8 @@ infra/*.tfplan
 
 # written by `tofu apply`
 ansible/inventory.yml
+ansible/inventory-*.yml
+!ansible/inventory.example.yml
 
 .venv/
 *.retry

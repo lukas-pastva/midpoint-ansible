@@ -1,0 +1,426 @@
+---
+# Upgrades midPoint on a server to a newer release with the tools and in the order of the
+# upgrade guide: https://docs.evolveum.com/midpoint/reference/upgrade/upgrade-guide/
+#
+#   1. the ninja of the installed release checks what is there: every node on one version, the
+#      schema of the database the one that release expects, the objects readable (midPoint runs)
+#   2. the new distribution is downloaded and unpacked beside the installation
+#   3. midPoint is stopped; a server that owns its backups makes one now
+#   4. the ninja of the new release brings the schema of the database up to date and replaces
+#      the installation (the files it replaces are kept); the new start script writes the
+#      systemd unit again
+#   5. the initial objects of the new release are merged in, midPoint is started, has to answer
+#      as the new version, and the check of step 1 is made again by the new ninja
+#
+# The midPoint home is not touched: the keystore, the connectors and the logs stay.
+# A run that failed after step 3 began can be started again with the same arguments: it goes
+# on from step 3 (every step from there can be repeated) and leaves midPoint stopped until
+# it gets through.
+#
+# Made for a maintenance release (4.11.2 to 4.11.3) and rehearsed with one. For the next feature
+# release the guide asks for more (be on the last maintenance release first, read what is
+# removed, act on the report of "verify"), so the playbook refuses one unless it is told
+# upgrade_feature_release=true. Rehearse on a copy first (restore.yml). For more than one node,
+# stop them all before step 3: this playbook takes one node at a time.
+#
+#   ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_only_check=true   # steps 1 and 2
+#   ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_host=midpoint-copy
+- name: Upgrade midPoint to a newer release
+  hosts: midpoint
+  become: true
+  serial: 1
+  vars:
+    upgrade_to: ""
+    # steps 1 and 2 only: midPoint keeps running and nothing of it is changed
+    upgrade_only_check: false
+    # allow another feature release (4.11 to 4.12); see the head of this file
+    upgrade_feature_release: false
+    # merge the initial objects of the new release into the repository (step 5)
+    upgrade_initial_objects: true
+    upgrade_dist_dir: "/opt/midpoint-dist-{{ upgrade_to }}"
+    upgrade_report_dir: "/var/tmp/midpoint-upgrade-{{ upgrade_to }}"
+    # written when step 3 begins, removed at the end: "from to"
+    upgrade_marker: /var/lib/midpoint-upgrade-in-progress
+    upgrade_ninja_env:
+      JAVA_HOME: "{{ midpoint_java_home }}"
+      MIDPOINT_HOME: "{{ midpoint_home }}"
+    # -B: no colours, it is read from a log
+    upgrade_ninja: "runuser -u {{ midpoint_user }} -- bin/ninja.sh -B"
+    # what the start script itself prints, empty lines, progress, and a line for every initial object that did not change
+    upgrade_noise: '^WARNING|stray|^.INFO. *$|^ *$|INFO. .INFO. Processed|no differences found'
+    upgrade_schema_sql: >-
+      select value from {{ midpoint_db_user }}.m_global_metadata where name = 'schemaChangeNumber'
+      union all select value from {{ midpoint_db_user }}.m_global_metadata where name = 'schemaAuditChangeNumber'
+  tasks:
+    - name: A release is named
+      ansible.builtin.assert:
+        that: upgrade_to is match('^[0-9]+\.[0-9]+(\.[0-9]+)?$')
+        fail_msg: "Say which release: -e upgrade_to=4.11.3"
+        quiet: true
+
+    - name: Which midPoint is installed
+      ansible.builtin.command: "{{ upgrade_ninja }} -V"
+      args:
+        chdir: "{{ midpoint_install_dir }}"
+      environment: "{{ upgrade_ninja_env }}"
+      register: upgrade_installed
+      changed_when: false
+      check_mode: false
+
+    - name: Did an earlier run stop half way
+      ansible.builtin.slurp:
+        src: "{{ upgrade_marker }}"
+      register: upgrade_marker_file
+      failed_when: false
+
+    - name: Remember both
+      ansible.builtin.set_fact:
+        upgrade_from: >-
+          {{ (upgrade_marker_file.content | b64decode).split()[0] if upgrade_marker_file.content is defined
+             else upgrade_installed.stdout | regex_search('Version: ([0-9][0-9A-Za-z.-]*)', '\1') | first }}
+        upgrade_resumed: "{{ upgrade_marker_file.content is defined }}"
+
+    - name: An unfinished upgrade can only be finished
+      ansible.builtin.assert:
+        that: (upgrade_marker_file.content | b64decode).split()[1] == upgrade_to
+        fail_msg: >-
+          An upgrade {{ (upgrade_marker_file.content | b64decode).split() | join(' to ') }} did not get through on
+          {{ inventory_hostname }} ({{ upgrade_marker }}). Finish that one first.
+        quiet: true
+      when: upgrade_resumed | bool
+
+    - name: Say so
+      ansible.builtin.debug:
+        msg: "An upgrade {{ upgrade_from }} to {{ upgrade_to }} stopped half way on {{ inventory_hostname }}: going on from step 3."
+      when: upgrade_resumed | bool
+
+    - name: Nothing to do when that release is installed already
+      ansible.builtin.debug:
+        msg: "midPoint {{ upgrade_from }} is installed on {{ inventory_hostname }}: nothing to upgrade."
+      when: upgrade_from == upgrade_to
+
+    - name: End here in that case
+      ansible.builtin.meta: end_host
+      when: upgrade_from == upgrade_to
+
+    # Steps 1 and 2 describe the server before the upgrade; when one is under way they are skipped.
+    - name: Steps 1 and 2
+      when: not (upgrade_resumed | bool)
+      block:
+
+        - name: Only upwards
+          ansible.builtin.assert:
+            that: upgrade_to is version(upgrade_from, '>')
+            fail_msg: "midPoint {{ upgrade_from }} is installed; {{ upgrade_to }} is not newer. This playbook only goes up; the way back is in the README."
+            quiet: true
+
+        - name: Within one feature release, unless told otherwise
+          ansible.builtin.assert:
+            that: upgrade_feature_release | bool or upgrade_from.split('.')[:2] == upgrade_to.split('.')[:2]
+            fail_msg: >-
+              {{ upgrade_from }} to {{ upgrade_to }} is another feature release. Read its release notes and the upgrade guide
+              first; then -e upgrade_feature_release=true runs the same steps. That path was not rehearsed with this playbook.
+            quiet: true
+
+        # --- 1. the checks of the installed release's ninja; they only read -------------------------
+        - name: Directory for the reports of the checks
+          ansible.builtin.file:
+            path: "{{ upgrade_report_dir }}"
+            state: directory
+            owner: "{{ midpoint_user }}"
+            group: "{{ midpoint_user }}"
+            mode: "0750"
+
+        - name: Are all nodes on one version and the schema the one it expects (pre-upgrade-check)
+          ansible.builtin.command: "{{ upgrade_ninja }} pre-upgrade-check"
+          args:
+            chdir: "{{ midpoint_install_dir }}"
+          environment: "{{ upgrade_ninja_env }}"
+          register: upgrade_precheck
+          changed_when: false
+          failed_when: false
+
+        - name: Do the objects in the repository hold anything that is deprecated or removed (verify)
+          ansible.builtin.command: >-
+            {{ upgrade_ninja }} verify --report-style csv --overwrite --output {{ upgrade_report_dir }}/verify.csv
+          args:
+            chdir: "{{ midpoint_install_dir }}"
+          environment: "{{ upgrade_ninja_env }}"
+          register: upgrade_verify
+          changed_when: false
+          failed_when: false
+
+        - name: Show what they said
+          ansible.builtin.debug:
+            msg: >-
+              {{ ['--- pre-upgrade-check (exit code ' ~ upgrade_precheck.rc ~ ')']
+                 + (upgrade_precheck.stdout_lines + upgrade_precheck.stderr_lines) | reject('search', upgrade_noise) | list
+                 + ['--- verify (exit code ' ~ upgrade_verify.rc ~ '), the full report: ' ~ upgrade_report_dir ~ '/verify.csv']
+                 + (upgrade_verify.stdout_lines + upgrade_verify.stderr_lines) | reject('search', upgrade_noise) | list }}
+
+        - name: Both checks let the upgrade go on
+          ansible.builtin.assert:
+            that:
+              - upgrade_precheck.rc == 0
+              - upgrade_verify.rc == 0
+              - "'0 critical' in (upgrade_verify.stdout ~ upgrade_verify.stderr)"
+            fail_msg: "A check stopped the upgrade; see above. Nothing was changed."
+            quiet: true
+
+        # --- 2. the new distribution, beside the installation ---------------------------------------
+        - name: Download the distribution of the new release
+          ansible.builtin.get_url:
+            url: "{{ midpoint_dist_url | replace(midpoint_version, upgrade_to) }}"
+            dest: "/opt/midpoint-{{ upgrade_to }}-dist.tar.gz"
+            mode: "0644"
+
+        - name: Directory for it
+          ansible.builtin.file:
+            path: "{{ upgrade_dist_dir }}"
+            state: directory
+            owner: "{{ midpoint_user }}"
+            group: "{{ midpoint_user }}"
+            mode: "0755"
+
+        - name: Unpack it
+          ansible.builtin.unarchive:
+            src: "/opt/midpoint-{{ upgrade_to }}-dist.tar.gz"
+            dest: "{{ upgrade_dist_dir }}"
+            remote_src: true
+            extra_opts:
+              - --strip-components=1
+            owner: "{{ midpoint_user }}"
+            group: "{{ midpoint_user }}"
+            creates: "{{ upgrade_dist_dir }}/lib/midpoint.jar"
+
+        - name: Which release was downloaded
+          ansible.builtin.command: "{{ upgrade_ninja }} -V"
+          args:
+            chdir: "{{ upgrade_dist_dir }}"
+          environment: "{{ upgrade_ninja_env }}"
+          register: upgrade_downloaded
+          changed_when: false
+
+        - name: It is the one that was asked for
+          ansible.builtin.assert:
+            that: "('Version: ' ~ upgrade_to ~ ',') in upgrade_downloaded.stdout"
+            fail_msg: "The archive does not hold midPoint {{ upgrade_to }}: {{ upgrade_downloaded.stdout | truncate(200) }}"
+            quiet: true
+
+        - name: Checked only
+          ansible.builtin.debug:
+            msg: >-
+              midPoint {{ upgrade_from }} on {{ inventory_hostname }} is ready for {{ upgrade_to }} as far as the checks see.
+              Nothing of it was changed; the new distribution waits in {{ upgrade_dist_dir }}.
+          when: upgrade_only_check | bool
+
+        - name: End here when only the checks were asked for
+          ansible.builtin.meta: end_host
+          when: upgrade_only_check | bool
+
+    - name: The server is named
+      ansible.builtin.assert:
+        that:
+          - upgrade_host is defined
+          - upgrade_host == inventory_hostname
+        fail_msg: >-
+          Nothing was changed. Say which server is to be upgraded: -e upgrade_host={{ inventory_hostname }}
+          (and limit the run to it with -l).
+        quiet: true
+
+    # --- 3. stop, and a backup that belongs to the stopped state --------------------------------
+    - name: Note that an upgrade is under way
+      ansible.builtin.copy:
+        content: "{{ upgrade_from }} {{ upgrade_to }}\n"
+        dest: "{{ upgrade_marker }}"
+        mode: "0644"
+
+    - name: Stop midPoint
+      ansible.builtin.systemd_service:
+        name: midpoint
+        state: stopped
+
+    # A copy that only reads the repository has its way back there already: restore it again.
+    - name: Back up the stopped midPoint (a server that owns its backups)
+      ansible.builtin.command: /usr/local/sbin/midpoint-backup diff
+      async: "{{ backup_first_timeout | default(14400) }}"
+      poll: 15
+      register: upgrade_backup
+      changed_when: true
+      when:
+        - backup_enabled | default(false) | bool
+        - not (backup_read_only | default(false) | bool)
+
+    - name: Schema of the database before
+      ansible.builtin.command:
+        argv: [runuser, -u, postgres, --, psql, -d, "{{ midpoint_db_name }}", -qAtX, -c, "{{ upgrade_schema_sql }}"]
+      args:
+        chdir: /
+      register: upgrade_schema_before
+      changed_when: false
+
+    # --- 4. the database, then the installation -------------------------------------------------
+    # The scripts add only what is missing, so they are run for every upgrade.
+    - name: Bring the schema of the repository and of the audit up to date
+      ansible.builtin.command: "{{ upgrade_ninja }} run-sql --upgrade --mode {{ item }}"
+      args:
+        chdir: "{{ upgrade_dist_dir }}"
+      environment: "{{ upgrade_ninja_env }}"
+      loop: [REPOSITORY, AUDIT]
+      register: upgrade_sql
+      changed_when: true
+
+    - name: Schema of the database after
+      ansible.builtin.command:
+        argv: [runuser, -u, postgres, --, psql, -d, "{{ midpoint_db_name }}", -qAtX, -c, "{{ upgrade_schema_sql }}"]
+      args:
+        chdir: /
+      register: upgrade_schema_after
+      changed_when: false
+
+    # ninja stops half way at a directory that is not midPoint's own
+    - name: Owner of the installation
+      ansible.builtin.include_role:
+        name: midpoint
+        tasks_from: owner
+
+    - name: Replace the installation with the new release (the replaced files are kept)
+      ansible.builtin.command: >-
+        {{ upgrade_ninja }} upgrade-installation
+        --distribution-directory {{ upgrade_dist_dir }}
+        --installation-directory {{ midpoint_install_dir }}
+        --backup-installation-directory
+      args:
+        chdir: "{{ upgrade_dist_dir }}"
+      environment: "{{ upgrade_ninja_env }}"
+      register: upgrade_install
+      changed_when: true
+
+    - name: Which midPoint is installed now
+      ansible.builtin.command: "{{ upgrade_ninja }} -V"
+      args:
+        chdir: "{{ midpoint_install_dir }}"
+      environment: "{{ upgrade_ninja_env }}"
+      register: upgrade_now
+      changed_when: false
+
+    - name: It is the new release
+      ansible.builtin.assert:
+        that: "('Version: ' ~ upgrade_to ~ ',') in upgrade_now.stdout"
+        fail_msg: "The installation still answers as {{ upgrade_now.stdout | truncate(120) }}. midPoint was left stopped."
+        quiet: true
+
+    - name: The systemd unit, from the start script of the new release
+      ansible.builtin.include_role:
+        name: midpoint
+        tasks_from: unit
+
+    # its head names the release it was written for
+    - name: The config.xml, for the new release
+      ansible.builtin.include_role:
+        name: midpoint
+        tasks_from: config
+      vars:
+        midpoint_version: "{{ upgrade_to }}"
+
+    # --- 5. initial objects, start ---------------------------------------------------------------
+    - name: Which initial objects of the new release differ from the ones in the repository (changes nothing)
+      ansible.builtin.command: "{{ upgrade_ninja }} initial-objects --dry-run"
+      args:
+        chdir: "{{ midpoint_install_dir }}"
+      environment: "{{ upgrade_ninja_env }}"
+      register: upgrade_objects_dry
+      changed_when: false
+
+    - name: Merge the initial objects of the new release in
+      ansible.builtin.command: "{{ upgrade_ninja }} initial-objects"
+      args:
+        chdir: "{{ midpoint_install_dir }}"
+      environment: "{{ upgrade_ninja_env }}"
+      register: upgrade_objects
+      changed_when: true
+      when: upgrade_initial_objects | bool
+
+    - name: Show what was done
+      ansible.builtin.debug:
+        msg: >-
+          {{ ['--- schema change numbers (repository, audit): ' ~ upgrade_schema_before.stdout_lines | join(', ')
+              ~ ' before, ' ~ upgrade_schema_after.stdout_lines | join(', ') ~ ' after']
+             + ['--- schema scripts']
+             + (upgrade_sql.results | map(attribute='stdout_lines') | flatten) | reject('search', upgrade_noise) | list
+             + ['--- installation']
+             + (upgrade_install.stdout_lines + upgrade_install.stderr_lines) | reject('search', upgrade_noise) | list
+             + ['--- initial objects, dry run']
+             + (upgrade_objects_dry.stdout_lines + upgrade_objects_dry.stderr_lines) | reject('search', upgrade_noise) | list
+             + ['--- initial objects' ~ ('' if upgrade_initial_objects | bool else ': not merged, on request')]
+             + ((upgrade_objects.stdout_lines | default([])) + (upgrade_objects.stderr_lines | default([]))) | reject('search', upgrade_noise) | list }}
+
+    - name: Apply the new unit
+      ansible.builtin.meta: flush_handlers
+
+    - name: Run midPoint
+      ansible.builtin.systemd_service:
+        name: midpoint
+        state: started
+        daemon_reload: true
+
+    - name: Wait until midPoint answers
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health"
+        return_content: true
+      register: upgrade_health
+      until: upgrade_health.status == 200 and (upgrade_health.json.status | default('')) == 'UP'
+      retries: 60
+      delay: 10
+
+    - name: The check of step 1 again, by the ninja of the new release
+      ansible.builtin.command: "{{ upgrade_ninja }} pre-upgrade-check"
+      args:
+        chdir: "{{ midpoint_install_dir }}"
+      environment: "{{ upgrade_ninja_env }}"
+      register: upgrade_postcheck
+      changed_when: false
+      failed_when: false
+
+    - name: What the upgraded server looks like
+      ansible.builtin.shell: |
+        set -o pipefail
+        log={{ midpoint_home }}/log/midpoint.log
+        since="$(systemctl show midpoint -p ActiveEnterTimestamp --value)"
+        echo "--- services"
+        systemctl is-active midpoint {{ postgresql_service }} | paste -sd' '
+        echo "--- midPoint health"
+        curl -s http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health
+        echo
+        echo "--- the version midPoint printed when it started"
+        grep -a '^  Version: ' "$log" | tail -n 1 || true
+        echo "--- the installations ninja kept (remove them when the upgrade is accepted)"
+        du -sh {{ midpoint_install_dir }}/.backup-* 2>/dev/null || true
+        echo "--- midPoint log since $(date -d "$since" '+%F %T'): lines with ERROR"
+        awk -v from="$(date -d "$since" '+%F %T')" '$0 >= from' "$log" | grep -c ' ERROR ' || true
+        awk -v from="$(date -d "$since" '+%F %T')" '$0 >= from' "$log" | grep ' ERROR ' | cut -c1-240 | head -n 10 || true
+      args:
+        executable: /bin/bash
+        chdir: /
+      register: upgrade_state
+      changed_when: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: >-
+          {{ ['--- pre-upgrade-check of the new release (exit code ' ~ upgrade_postcheck.rc ~ ')']
+             + (upgrade_postcheck.stdout_lines + upgrade_postcheck.stderr_lines) | reject('search', upgrade_noise) | list
+             + upgrade_state.stdout_lines
+             + ['midPoint ' ~ upgrade_from ~ ' -> ' ~ upgrade_to ~ ' on ' ~ inventory_hostname ~ '. Now set midpoint_version: "' ~ upgrade_to
+                ~ '" for this server, so that site.yml describes what is installed.'] }}
+
+    - name: The node reports the new version and the schema is the one the new release expects
+      ansible.builtin.assert:
+        that: upgrade_postcheck.rc == 0
+        fail_msg: "midPoint runs, but the check of the new release does not pass; see above."
+        quiet: true
+
+    - name: The upgrade got through
+      ansible.builtin.file:
+        path: "{{ upgrade_marker }}"
+        state: absent

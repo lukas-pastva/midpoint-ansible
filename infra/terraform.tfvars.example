@@ -33,3 +33,14 @@ ssh_from = ["203.0.113.10/32"]
 #   monitoring_instance              = "midpoint.example.com"
 #   monitoring_labels                = { env = "test", country = "sk" }
 # }
+
+# a second server from the same code (a copy to rehearse a restore or an upgrade on): give it a
+# name, a workspace of its own (tofu workspace new copy) and an inventory file of its own, or it
+# overwrites the first one's
+# name           = "midpoint-copy"
+# inventory_file = "../ansible/inventory-copy.yml"
+# ansible_vars = {
+#   backup_enabled   = true     # with the same backup_* settings as the server it restores from
+#   backup_read_only = true     # reads the repository, never writes to it
+#   midpoint_scheduler_initially_stopped = true
+# }

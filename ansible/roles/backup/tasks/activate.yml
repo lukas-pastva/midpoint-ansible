@@ -1,0 +1,142 @@
+---
+# The repositories, the shipping of the write-ahead log, the timers and the first backup: what
+# makes this server the owner of its backups.
+# --- the repositories -----------------------------------------------------------------------------
+- name: Create the pgBackRest repository for this database (nothing happens when it is there)
+  ansible.builtin.command: runuser -u postgres -- pgbackrest --stanza={{ backup_stanza }} --log-level-console=info stanza-create
+  args:
+    chdir: /
+  register: backup_stanza_create
+  changed_when: "'already exists' not in backup_stanza_create.stdout"
+
+# exit code 10: the repository does not exist; anything else is a real error (keys, network)
+- name: Is there a restic repository
+  ansible.builtin.command: /usr/local/sbin/midpoint-restic cat config --no-lock
+  register: backup_restic_config
+  changed_when: false
+  failed_when: backup_restic_config.rc not in [0, 10]
+  no_log: true
+
+- name: Create the restic repository
+  ansible.builtin.command: /usr/local/sbin/midpoint-restic init
+  when: backup_restic_config.rc == 10
+  changed_when: true
+
+# --- PostgreSQL ships its write-ahead log -----------------------------------------------------------
+- name: PostgreSQL reads settings from conf.d
+  ansible.builtin.lineinfile:
+    path: "{{ postgresql_data }}/postgresql.conf"
+    regexp: '^\s*include_dir\s*='
+    line: "include_dir = 'conf.d'"
+  register: backup_include_dir
+
+- name: Directory conf.d
+  ansible.builtin.file:
+    path: "{{ postgresql_data }}/conf.d"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+
+- name: Settings that ship the write-ahead log
+  ansible.builtin.template:
+    src: 10-archive.conf.j2
+    dest: "{{ postgresql_data }}/conf.d/10-archive.conf"
+    owner: postgres
+    group: postgres
+    mode: "0600"
+  register: backup_archive_conf
+
+- name: PostgreSQL reads its settings again
+  ansible.builtin.systemd_service:
+    name: "{{ postgresql_service }}"
+    state: reloaded
+  when: backup_include_dir is changed or backup_archive_conf is changed
+
+# archive_mode is the one setting here that a reload cannot apply
+- name: Does a setting wait for a restart of PostgreSQL
+  ansible.builtin.command: >-
+    runuser -u postgres -- psql -qAtX -c "select count(*) from pg_settings where pending_restart and name = 'archive_mode'"
+  args:
+    chdir: /
+  register: backup_pending_restart
+  changed_when: false
+
+- name: Restart PostgreSQL once, to switch the shipping of the log on
+  when: backup_pending_restart.stdout | trim != '0'
+  block:
+    - name: The restart is wanted
+      ansible.builtin.assert:
+        that: backup_postgresql_restart | bool
+        fail_msg: >-
+          Shipping of the write-ahead log is configured, but it starts only after a restart of
+          PostgreSQL ({{ postgresql_service }}), and backup_postgresql_restart is false. Restart it at a
+          moment of your choice (midPoint reconnects by itself) and run the playbook again.
+        quiet: true
+
+    - name: Restart PostgreSQL
+      ansible.builtin.systemd_service:
+        name: "{{ postgresql_service }}"
+        state: restarted
+
+    - name: Wait until PostgreSQL takes connections
+      ansible.builtin.command: "{{ postgresql_bin }}/pg_isready -q"
+      register: backup_pg_ready
+      changed_when: false
+      retries: 30
+      delay: 2
+      until: backup_pg_ready.rc == 0
+
+    - name: Wait until midPoint is healthy again
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ midpoint_http_port }}/midpoint/actuator/health"
+        return_content: true
+      register: backup_midpoint_health
+      retries: 30
+      delay: 5
+      until: backup_midpoint_health.status == 200 and (backup_midpoint_health.json.status | default('')) == 'UP'
+
+# The proof that the way works: pgBackRest makes PostgreSQL finish a segment of the log and
+# waits until it sees that segment in the repository.
+- name: A segment of the write-ahead log reaches the repository
+  ansible.builtin.command: runuser -u postgres -- pgbackrest --stanza={{ backup_stanza }} --log-level-console=info check
+  args:
+    chdir: /
+  changed_when: false
+
+# --- timers, and the first backup -------------------------------------------------------------------
+- name: Apply new units before they are started
+  ansible.builtin.meta: flush_handlers
+
+- name: Timers run now and after a reboot
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: "{{ ['midpoint-backup-full.timer', 'midpoint-backup-diff.timer', 'midpoint-backup-metrics.timer']
+            + (['midpoint-restore-test.timer'] if backup_restore_test_calendar | length > 0 else []) }}"
+
+- name: What the repositories hold
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd /
+    db="$(runuser -u postgres -- pgbackrest --stanza={{ backup_stanza }} --output=json --log-level-console=off info | jq '.[0].backup | length')"
+    home="$(/usr/local/sbin/midpoint-restic snapshots --tag midpoint-home --json --no-lock | jq 'length')"
+    echo "$db $home"
+  args:
+    executable: /bin/bash
+  register: backup_have
+  changed_when: false
+
+# A server that ships its log but has no backup to replay it onto cannot be restored: the
+# first backup is made now, not at the first night.
+- name: The first backup
+  ansible.builtin.command: "/usr/local/sbin/midpoint-backup {{ 'full' if backup_have.stdout.split()[0] == '0' else 'diff' }}"
+  when: "'0' in backup_have.stdout.split()"
+  async: "{{ backup_first_timeout }}"
+  poll: 15
+  changed_when: true
+
+- name: Report on the backups
+  ansible.builtin.import_tasks: report.yml

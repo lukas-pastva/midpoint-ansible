@@ -49,6 +49,9 @@
     group: "{{ midpoint_user }}"
     creates: "{{ midpoint_install_dir }}/lib/midpoint.jar"
 
+- name: Owner of the installation
+  ansible.builtin.import_tasks: owner.yml
+
 # The home directory is a mount point here, created by the storage role. This comes after the
 # unpacking on purpose: the archive carries a "var" directory of its own and resets the mode.
 - name: Home directory belongs to midPoint and is closed to others
@@ -80,36 +83,10 @@
   ansible.builtin.import_tasks: database.yml
 
 - name: Configuration (config.xml)
-  ansible.builtin.template:
-    src: config.xml.j2
-    dest: "{{ midpoint_home }}/config.xml"
-    owner: "{{ midpoint_user }}"
-    group: "{{ midpoint_user }}"
-    mode: "0640"
-  notify: Restart midPoint
+  ansible.builtin.import_tasks: config.yml
 
-# The start script of the distribution knows which Java options this version needs, so the
-# unit comes from it ("midpoint.sh generate") and is not a copy that would age in this repository.
-- name: Let the start script of the distribution write the systemd unit
-  ansible.builtin.command: >-
-    runuser -u {{ midpoint_user }} -- {{ midpoint_install_dir }}/bin/midpoint.sh generate
-  args:
-    chdir: "{{ midpoint_install_dir }}"
-  environment:
-    JAVA_HOME: "{{ midpoint_java_home }}"
-    MIDPOINT_HOME: "{{ midpoint_home }}"
-    MP_MEM_INIT: "{{ midpoint_mem_init }}"
-    MP_MEM_MAX: "{{ midpoint_mem_max }}"
-  register: midpoint_unit
-  changed_when: false
-  failed_when: "midpoint_unit.rc != 0 or 'ExecStart=' not in midpoint_unit.stdout"
-
-- name: Systemd unit
-  ansible.builtin.copy:
-    content: "{{ midpoint_unit.stdout }}\n"
-    dest: /etc/systemd/system/midpoint.service
-    mode: "0644"
-  notify: Restart midPoint
+- name: Systemd unit, written by the start script of the distribution
+  ansible.builtin.import_tasks: unit.yml
 
 - name: Directory for local additions to the unit
   ansible.builtin.file:

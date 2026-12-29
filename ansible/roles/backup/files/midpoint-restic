@@ -9,4 +9,13 @@ set -a
 # the keys of the bucket; there are none when the repository is a directory
 [ -f /etc/midpoint-backup/restic-keys.env ] && . /etc/midpoint-backup/restic-keys.env
 set +a
+# A server that only reads the repository (a restored copy next to the original) may list and
+# fetch, and does not even leave a lock behind.
+if [ "${REPOSITORY_READ_ONLY:-0}" = 1 ]; then
+  case "${1:-}" in
+    snapshots|restore|ls|cat|find|diff|dump|stats|check|version|help) ;;
+    *) echo "midpoint-restic: this server only reads the repository; '${1:-}' is not allowed here" >&2; exit 2 ;;
+  esac
+  exec /usr/local/bin/restic --no-lock -o "s3.bucket-lookup=${RESTIC_S3_BUCKET_LOOKUP:-auto}" "$@"
+fi
 exec /usr/local/bin/restic -o "s3.bucket-lookup=${RESTIC_S3_BUCKET_LOOKUP:-auto}" "$@"

@@ -1,0 +1,345 @@
+#!/bin/bash
+# Puts the database and the midPoint home of THIS server back from the backups. What is here
+# now is moved aside and replaced.
+#
+# For a server that only reads the repository (backup_read_only): a new server that stands in
+# for a lost one, or a copy next to the original for a rehearsal. The restored PostgreSQL never
+# ships its own log: two servers writing their history into one repository would spoil it for
+# the next restore.
+#
+#   midpoint-restore --plan [--time T]         what would be restored and what replaced; changes nothing
+#   midpoint-restore --onto NAME [--time T]    do it; NAME has to be this server's host name
+#
+#   --time 'YYYY-MM-DD HH:MM[:SS]'   the database as it was at that moment (the server's time zone);
+#                                    without it, as fresh as the shipped log allows
+#   --drop-old                       do not keep the database directory that is replaced
+#
+# When it ends well, PostgreSQL runs on the restored database and midPoint is stopped: the
+# playbook restore.yml writes config.xml for this server and starts it.
+set -u -o pipefail
+. /etc/midpoint-backup/backup.conf
+
+plan=no onto="" target="" keep_old=yes
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plan)     plan=yes ;;
+    --onto)     onto="${2:-}"; shift ;;
+    --time)     target="${2:-}"; shift ;;
+    --drop-old) keep_old=no ;;
+    *) echo "usage: $0 --plan [--time T] | --onto NAME [--time 'YYYY-MM-DD HH:MM[:SS]'] [--drop-old]" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ "$(id -u)" = 0 ] || { echo "run it as root" >&2; exit 2; }
+me="$(hostname -s)"
+target_epoch=""
+if [ -n "$target" ]; then
+  target_epoch="$(date -d "$target" +%s 2>/dev/null)" || { echo "cannot read the time '$target'" >&2; exit 2; }
+  [ "$target_epoch" -lt "$(date +%s)" ] || { echo "the time '$target' is in the future" >&2; exit 2; }
+  target="$(date -u -d "@$target_epoch" '+%F %T+00')"
+fi
+if [ "$plan" = no ]; then
+  [ -n "$onto" ] || { echo "say which server: --onto $me (or --plan to look only)" >&2; exit 2; }
+  [ "$onto" = "$me" ] || { echo "this server is '$me', not '$onto': nothing was touched" >&2; exit 2; }
+  if [ "${REPOSITORY_READ_ONLY:-0}" != 1 ]; then
+    echo "This server ships its own write-ahead log to the repository (backup_read_only is off)." >&2
+    echo "Restoring it in place is not automated here: see 'Restoring for real' in the README." >&2
+    exit 2
+  fi
+fi
+
+exec 9> /run/midpoint-restore.lock
+flock -n 9 || { echo "another restore is running"; exit 75; }
+cd /
+
+started="$(date +%s)"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+problems=()
+ok()   { echo "  ok       $*"; }
+bad()  { echo "  FAILED   $*"; problems+=("$*"); }
+note() { echo "  note     $*"; }
+sql()  { runuser -u postgres -- psql -p "$PGPORT" -d "$1" -qAtX -v ON_ERROR_STOP=1 -c "$2" 2>/dev/null; }
+when() { date -u -d "@$1" '+%F %H:%M:%S UTC'; }
+minutes() { if [ "$1" -ge 120 ]; then echo "$(( $1 / 60 )) min"; else echo "$1 s"; fi; }
+mb() { echo "$(( $1 / 1024 / 1024 )) MB"; }
+
+verdict() {
+  local took=$(( $(date +%s) - started ))
+  echo
+  if [ "${#problems[@]}" -eq 0 ]; then
+    echo "RESTORED on $me, $(date -u '+%F %H:%M UTC'), in $(minutes "$took"): the database $as_of, from the backup $label; the midPoint home from the snapshot $snapshot."
+    echo "PostgreSQL runs and does not ship its log. midPoint is stopped."
+    [ -n "${old:-}" ] && [ -d "$old" ] && echo "The database that was here is kept in $old ($(du -sh "$old" 2>/dev/null | cut -f1)); remove it when the restore is accepted."
+    [ -n "${kept_home:-}" ] && echo "The keystore, config.xml and database password that were here are kept in $kept_home."
+    exit 0
+  fi
+  echo "RESTORE FAILED on $me, $(date -u '+%F %H:%M UTC'), after $(minutes "$took"):"
+  printf '  - %s\n' "${problems[@]}"
+  echo "midPoint is stopped and should stay stopped until this is understood."
+  exit 1
+}
+
+# --- what the repository holds ----------------------------------------------------------------------
+echo "=== 1. what the repository holds"
+if ! info="$(runuser -u postgres -- pgbackrest --stanza="$STANZA" --output=json --log-level-console=off info 2>&1)" \
+   || [ "$(jq -r '.[0].status.code // 99' <<<"$info" 2>/dev/null)" != 0 ]; then
+  echo "  FAILED   the pgBackRest repository cannot be read or holds no backup: $(jq -r '.[0].status.message // empty' <<<"$info" 2>/dev/null || head -1 <<<"$info")"
+  exit 1
+fi
+oldest_stop="$(jq -r '.[0].backup | min_by(.timestamp.stop) | .timestamp.stop' <<<"$info")"
+newest_stop="$(jq -r '.[0].backup | max_by(.timestamp.stop) | .timestamp.stop' <<<"$info")"
+ok "$(jq '.[0].backup | length' <<<"$info") database backups, finished between $(when "$oldest_stop") and $(when "$newest_stop")"
+if [ -n "$target_epoch" ]; then
+  if [ "$target_epoch" -lt "$oldest_stop" ]; then
+    echo "  FAILED   no backup was finished before $target: the oldest is from $(when "$oldest_stop")"
+    exit 1
+  fi
+  pick=".[0].backup | map(select(.timestamp.stop <= $target_epoch)) | max_by(.timestamp.stop)"
+else
+  pick=".[0].backup | max_by(.timestamp.stop)"
+fi
+label="$(jq -r "$pick | .label" <<<"$info")"
+kind="$(jq -r "$pick | .type" <<<"$info")"
+stop="$(jq -r "$pick | .timestamp.stop" <<<"$info")"
+size="$(jq -r "$pick | .info.size" <<<"$info")"
+if [ -n "$target" ]; then
+  ok "the database: backup $label ($kind, $(when "$stop"), $(mb "$size")) and the log after it up to $target"
+else
+  ok "the database: backup $label ($kind, $(when "$stop"), $(mb "$size")) and all the log after it"
+fi
+
+snaps="$(/usr/local/sbin/midpoint-restic snapshots --tag midpoint-home --json 2>/dev/null)" || snaps=""
+if [ -z "$snaps" ] || [ "$(jq 'length' <<<"$snaps" 2>/dev/null || echo 0)" = 0 ]; then
+  echo "  FAILED   the restic repository cannot be read or holds no snapshot of the midPoint home"
+  exit 1
+fi
+# the newest snapshot, or for a chosen moment the newest that is not younger than it; when
+# every snapshot is younger, the oldest one (the keystore seldom changes)
+best="" best_epoch=0 first="" first_epoch=0
+while read -r id short time host; do
+  epoch="$(date -d "$time" +%s 2>/dev/null)" || continue
+  if [ -z "$first" ] || [ "$epoch" -lt "$first_epoch" ]; then first="$id $short $epoch $host"; first_epoch="$epoch"; fi
+  if { [ -z "$target_epoch" ] || [ "$epoch" -le "$target_epoch" ]; } && [ "$epoch" -gt "$best_epoch" ]; then
+    best="$id $short $epoch $host"; best_epoch="$epoch"
+  fi
+done < <(jq -r '.[] | "\(.id) \(.short_id) \(.time) \(.hostname)"' <<<"$snaps")
+[ -n "$best" ] || best="$first"
+read -r snapshot_id snapshot snapshot_epoch snapshot_host <<<"$best"
+if [ -z "${snapshot_id:-}" ]; then
+  echo "  FAILED   the snapshots of the midPoint home could not be read"
+  exit 1
+fi
+ok "the midPoint home: snapshot $snapshot from $(when "$snapshot_epoch"), made on $snapshot_host"
+if [ -n "$target_epoch" ] && [ "$snapshot_epoch" -gt "$target_epoch" ]; then
+  note "no snapshot is as old as the moment asked for; the oldest one is taken"
+fi
+
+# --- what is here now -------------------------------------------------------------------------------
+echo "=== 2. what is here now, and would be replaced"
+parent="$(dirname "$PGDATA")"
+if [ -d "$PGDATA" ] && [ -n "$(ls -A "$PGDATA" 2>/dev/null)" ]; then
+  here_objects="$(sql "$DB_NAME" "select count(*) from $DB_SCHEMA.m_object" || true)"
+  note "a database in $PGDATA ($(du -sh "$PGDATA" 2>/dev/null | cut -f1)), PostgreSQL $(systemctl is-active "$PG_SERVICE" 2>/dev/null); midPoint objects in it: ${here_objects:-not readable}"
+else
+  note "no database in $PGDATA"
+fi
+note "midPoint is $(systemctl is-active "$MIDPOINT_SERVICE" 2>/dev/null), its home $MIDPOINT_HOME $([ -f "$MIDPOINT_HOME/keystore.jceks" ] && echo "has a keystore" || echo "has no keystore")"
+need=$(( size + size / 5 + 512 * 1024 * 1024 ))
+free="$(df --output=avail -B1 "$parent" | tail -1)"
+if [ "$free" -lt "$need" ]; then
+  echo "  FAILED   not enough room in $parent: $(mb "$free") free, $(mb "$need") wanted (the database, a fifth more and 512 MB)"
+  exit 1
+fi
+ok "room for the database in $parent: $(mb "$free") free, $(mb "$need") wanted"
+if [ "${REPOSITORY_READ_ONLY:-0}" != 1 ]; then
+  note "this server ships its own log to the repository: a restore onto it is refused (see the top of this script)"
+fi
+
+if [ "$plan" = yes ]; then
+  echo
+  echo "Nothing was changed. To do it:  $0 --onto $me${target:+ --time '$(date -d "@$target_epoch" '+%F %T')'}"
+  exit 0
+fi
+
+# --- the database -----------------------------------------------------------------------------------
+echo "=== 3. the database"
+systemctl stop "$MIDPOINT_SERVICE" 2>/dev/null || true
+systemctl stop "$PG_SERVICE"
+if systemctl is-active --quiet "$PG_SERVICE"; then
+  bad "PostgreSQL could not be stopped; nothing was replaced"
+  verdict
+fi
+ok "midPoint and PostgreSQL are stopped"
+
+# what is here is moved aside, not deleted: on the same file system that costs no time and no room
+old=""
+if [ -d "$PGDATA" ] && [ -n "$(ls -A "$PGDATA" 2>/dev/null)" ]; then
+  if mountpoint -q "$PGDATA"; then
+    if [ "$keep_old" = yes ]; then
+      bad "$PGDATA is a mount point and cannot be moved aside; nothing was replaced. Say --drop-old to empty it instead."
+      systemctl start "$PG_SERVICE" || true
+      verdict
+    fi
+    find "$PGDATA" -mindepth 1 -delete
+  else
+    old="$PGDATA.before-restore-$stamp"
+    mv "$PGDATA" "$old"
+  fi
+fi
+install -d -o postgres -g postgres -m 0700 "$PGDATA"
+command -v restorecon > /dev/null && restorecon -R "$PGDATA" 2>/dev/null
+
+put_back() {   # the restore did not work: what was here comes back
+  systemctl stop "$PG_SERVICE" 2>/dev/null || true
+  if [ -n "$old" ] && [ -d "$old" ]; then
+    rm -rf "$PGDATA" && mv "$old" "$PGDATA" && systemctl start "$PG_SERVICE" \
+      && echo "  note     the database that was here before is back in place and PostgreSQL runs on it"
+  fi
+}
+
+t0="$(date +%s)"
+moment=()
+[ -n "$target" ] && moment=(--type=time "--target=$target" --target-action=promote)
+# --archive-mode=off: pgBackRest writes "archive_mode = off" for the restored database
+if ! runuser -u postgres -- pgbackrest --stanza="$STANZA" --archive-mode=off --log-level-console=warn "${moment[@]}" restore; then
+  bad "pgBackRest could not restore the backup"
+  put_back
+  verdict
+fi
+ok "files of the backup fetched and checked against their checksums in $(minutes $(( $(date +%s) - t0 )))"
+
+# said a second time, where the original says "on": the settings file of the original server
+if [ -d "$PGDATA/conf.d" ]; then
+  printf '%s\n' "# Written by midpoint-restore on $me, $stamp." \
+                "# This database was restored from the backups of another server and does not ship its" \
+                "# own write-ahead log to their repository." \
+                "archive_mode = off" > "$PGDATA/conf.d/10-archive.conf"
+  chown postgres:postgres "$PGDATA/conf.d/10-archive.conf"; chmod 0600 "$PGDATA/conf.d/10-archive.conf"
+fi
+
+if ! systemctl start "$PG_SERVICE"; then
+  bad "PostgreSQL did not start on the restored files: $(tail -5 "$PGDATA"/log/*.log 2>/dev/null | tr '\n' ' ' | cut -c1-600)"
+  put_back
+  verdict
+fi
+deadline=$(( $(date +%s) + RESTORE_TEST_TIMEOUT ))
+while [ "$(sql postgres 'select pg_is_in_recovery()')" != f ]; do
+  if [ "$(date +%s)" -ge "$deadline" ] || ! systemctl is-active --quiet "$PG_SERVICE"; then
+    bad "PostgreSQL did not finish replaying the log: $(tail -5 "$PGDATA"/log/*.log 2>/dev/null | tr '\n' ' ' | cut -c1-600)"
+    put_back
+    verdict
+  fi
+  sleep 2
+done
+restore_seconds=$(( $(date +%s) - t0 ))
+ok "PostgreSQL replayed the write-ahead log and opened; from nothing to an open database in $(minutes "$restore_seconds")"
+
+if [ "$(sql postgres 'show archive_mode')" != off ]; then
+  systemctl stop "$PG_SERVICE"
+  bad "the restored PostgreSQL came up with archive_mode on; it was stopped at once. Look at the repository before the next backup of the original."
+  verdict
+fi
+ok "it does not ship its log (archive_mode off)"
+if [ "$keep_old" = no ] && [ -n "$old" ]; then
+  rm -rf "$old"
+  old=""
+fi
+
+last="$(sql postgres 'select coalesce(extract(epoch from pg_last_xact_replay_timestamp())::bigint, 0)')"
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+[ "$last" -gt "$stop" ] || last="$stop"
+as_of="as of $(when "$last")"
+objects="$(sql "$DB_NAME" "select count(*) from $DB_SCHEMA.m_object")"
+users="$(sql "$DB_NAME" "select count(*) from $DB_SCHEMA.m_user")"
+schema="$(sql "$DB_NAME" "select value from $DB_SCHEMA.m_global_metadata where name = 'schemaChangeNumber'")"
+if [ "${objects:-0}" -gt 0 ] 2>/dev/null && [ "${users:-0}" -gt 0 ] 2>/dev/null && [ -n "$schema" ]; then
+  ok "the newest change in it is from $(when "$last"); $objects objects, $users of them users, schema change number $schema"
+else
+  bad "the restored database does not look like midPoint's: objects '${objects:-}', users '${users:-}', schema change number '${schema:-}'"
+fi
+
+# --- the midPoint home ------------------------------------------------------------------------------
+echo "=== 4. the midPoint home"
+kept_home=""
+keep=()
+for f in keystore.jceks config.xml db-password; do [ -f "$MIDPOINT_HOME/$f" ] && keep+=("$f"); done
+if [ "${#keep[@]}" -gt 0 ]; then
+  kept_home="/root/midpoint-home-before-restore-$stamp.tar"
+  ( umask 077; tar -C "$MIDPOINT_HOME" -cf "$kept_home" "${keep[@]}" )
+fi
+# the log of the midPoint that ran here until now goes aside: what is written from now on is the restored one's
+if [ -f "$MIDPOINT_HOME/log/midpoint.log" ]; then
+  mv "$MIDPOINT_HOME/log/midpoint.log" "$MIDPOINT_HOME/log/midpoint.log.before-restore-$stamp"
+fi
+# Fetched into a directory of its own and moved into place from there: restic puts back the
+# owner of every directory on the way to the home too (/opt, the installation), and on this
+# server those belong to other numbers than on the one the snapshot was made on.
+scratch="$MIDPOINT_HOME/.restore-$stamp"
+install -d -o root -g root -m 0700 "$scratch"
+if /usr/local/sbin/midpoint-restic restore "$snapshot_id" --target "$scratch" > /dev/null 2>&1 && [ -s "$scratch$MIDPOINT_HOME/keystore.jceks" ]; then
+  # what the snapshot holds replaces what is here under the same name; what it leaves out (the logs) stays
+  shopt -s dotglob nullglob
+  for entry in "$scratch$MIDPOINT_HOME"/*; do
+    name="$(basename "$entry")"
+    rm -rf "${MIDPOINT_HOME:?}/$name"
+    mv "$entry" "$MIDPOINT_HOME/$name"
+  done
+  shopt -u dotglob nullglob
+  rm -rf "$scratch"
+  chown -R "$MIDPOINT_USER":"$MIDPOINT_USER" "$MIDPOINT_HOME"
+  command -v restorecon > /dev/null && restorecon -R "$MIDPOINT_HOME" 2>/dev/null
+  ok "restored from the snapshot $snapshot: the keystore, config.xml, the database password and what else it holds"
+else
+  rm -rf "$scratch"
+  bad "the midPoint home could not be fetched from the restic repository"
+  verdict
+fi
+
+# midPoint logs in to the database with the password in this file; the role in the restored
+# database carries the password of the original server, and so does the restored file
+password_file="$(sed -n 's:.*<jdbcPassword_FILE>\([^<]*\)</jdbcPassword_FILE>.*:\1:p' "$MIDPOINT_HOME/config.xml" | head -1)"
+if [ -n "$password_file" ] && [ -r "$password_file" ]; then
+  if PGPASSWORD="$(cat "$password_file")" psql -h 127.0.0.1 -p "$PGPORT" -U "$DB_SCHEMA" -d "$DB_NAME" -qAtX -c 'select 1' > /dev/null 2>&1; then
+    ok "the restored database accepts midPoint's login with the restored password file"
+  else
+    bad "the restored database refuses midPoint's login with the password in $password_file"
+  fi
+else
+  note "config.xml names no password file; the database login was not tried"
+fi
+
+# the question that decides whether midPoint can read what it stored encrypted: is every key the
+# database names in the keystore (the same check the weekly restore test makes)
+store_password="$(sed -n 's:.*<keyStorePassword>\([^<]*\)</keyStorePassword>.*:\1:p' "$MIDPOINT_HOME/config.xml" | head -1)"
+in_keystore="$(KEYSTORE_PASSWORD="${store_password:-changeit}" KEY_PASSWORD="${MIDPOINT_KEY_PASSWORD:-midpoint}" \
+               "$JAVA" -Xmx64m /usr/local/share/midpoint-backup/KeyNames.java "$MIDPOINT_HOME/keystore.jceks" 2>&1)"; java_rc=$?
+in_database="$(sql "$DB_NAME" "
+  select distinct m[1]
+    from (select fullobject from $DB_SCHEMA.m_object
+           where objecttype::text in ('RESOURCE', 'NODE', 'CONNECTOR', 'CONNECTOR_HOST', 'SYSTEM_CONFIGURATION', 'SECURITY_POLICY')
+          union all
+          (select fullobject from $DB_SCHEMA.m_user limit 5000)) o,
+         regexp_matches(convert_from(o.fullobject, 'UTF8'), 'keyName\"?\s*[:>]\s*\"?([A-Za-z0-9+/=]+)', 'g') m
+   where o.fullobject is not null")"
+if [ "$java_rc" -ne 0 ]; then
+  if grep -qiE "compiler|jdk.compiler" <<<"$in_keystore"; then
+    note "the keys in the keystore could not be listed: this Java cannot run a source file"
+  else
+    bad "the restored keystore cannot be opened with the password in the restored config.xml: $(head -1 <<<"$in_keystore")"
+  fi
+elif [ -z "$in_database" ]; then
+  ok "the keystore opens ($(wc -l <<<"$in_keystore") key); the database names no key in the objects looked at"
+else
+  missing=0
+  for name in $in_database; do
+    awk '{ print $2 }' <<<"$in_keystore" | grep -qxF -- "$name" || missing=$(( missing + 1 ))
+  done
+  if [ "$missing" -eq 0 ]; then
+    ok "every key the restored database names in its encrypted values ($(wc -w <<<"$in_database")) is in the restored keystore: midPoint can read them"
+  else
+    bad "$missing of the $(wc -w <<<"$in_database") keys the restored database names are NOT in the restored keystore: midPoint could not read those values"
+  fi
+fi
+
+note "config.xml is the original server's. Started with it, this midPoint runs the original's tasks and reaches its resources; restore.yml writes this server's own (with the task scheduler stopped, when it is told so)"
+verdict

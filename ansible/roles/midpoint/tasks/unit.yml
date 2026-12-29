@@ -1,0 +1,26 @@
+---
+# Also used by upgrade.yml: a new release may want other Java options, and its own start script
+# is the one that knows them.
+#
+# The start script of the distribution knows which Java options this version needs, so the
+# unit comes from it ("midpoint.sh generate") and is not a copy that would age in this repository.
+- name: Let the start script of the distribution write the systemd unit
+  ansible.builtin.command: >-
+    runuser -u {{ midpoint_user }} -- {{ midpoint_install_dir }}/bin/midpoint.sh generate
+  args:
+    chdir: "{{ midpoint_install_dir }}"
+  environment:
+    JAVA_HOME: "{{ midpoint_java_home }}"
+    MIDPOINT_HOME: "{{ midpoint_home }}"
+    MP_MEM_INIT: "{{ midpoint_mem_init }}"
+    MP_MEM_MAX: "{{ midpoint_mem_max }}"
+  register: midpoint_unit
+  changed_when: false
+  failed_when: "midpoint_unit.rc != 0 or 'ExecStart=' not in midpoint_unit.stdout"
+
+- name: Systemd unit
+  ansible.builtin.copy:
+    content: "{{ midpoint_unit.stdout }}\n"
+    dest: /etc/systemd/system/midpoint.service
+    mode: "0644"
+  notify: Restart midPoint

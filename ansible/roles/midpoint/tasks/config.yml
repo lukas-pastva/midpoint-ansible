@@ -1,0 +1,11 @@
+---
+# config.xml of this server. Also used by restore.yml: a restored midPoint home brings the
+# config.xml of the server it was backed up on.
+- name: Write config.xml
+  ansible.builtin.template:
+    src: config.xml.j2
+    dest: "{{ midpoint_home }}/config.xml"
+    owner: "{{ midpoint_user }}"
+    group: "{{ midpoint_user }}"
+    mode: "0640"
+  notify: Restart midPoint

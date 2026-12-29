@@ -41,5 +41,10 @@
         <expressions>
             <safeScriptingLanguagesOnly>true</safeScriptingLanguagesOnly>
         </expressions>
+{% if midpoint_scheduler_initially_stopped | bool %}
+        <taskManager>
+            <schedulerInitiallyStopped>true</schedulerInitiallyStopped>
+        </taskManager>
+{% endif %}
     </midpoint>
 </configuration>

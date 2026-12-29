@@ -75,3 +75,9 @@ variable "labels" {
     env = "test"
   }
 }
+
+variable "inventory_file" {
+  description = "Where the inventory for Ansible is written. Empty: ansible/inventory.yml. Give another name for a second server (in a workspace of its own), so that it does not overwrite the first one's."
+  type        = string
+  default     = ""
+}

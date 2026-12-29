@@ -72,7 +72,7 @@ resource "hcloud_volume_attachment" "data" {
 
 # The inventory for Ansible, so that nobody copies addresses by hand. Not committed.
 resource "local_file" "inventory" {
-  filename        = "${path.module}/../ansible/inventory.yml"
+  filename        = var.inventory_file != "" ? var.inventory_file : "${path.module}/../ansible/inventory.yml"
   file_permission = "0600"
   content = yamlencode({
     midpoint = {

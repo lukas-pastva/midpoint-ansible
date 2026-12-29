@@ -51,3 +51,10 @@ backup_restore_test_timeout: 3600
 
 # seconds the very first backup may take before Ansible gives up waiting
 backup_first_timeout: 14400
+
+# A server that only reads the repository: a copy restored from the backups of another server
+# that is still running and still owns them. The tools, the settings and the secrets are
+# installed, and nothing else: no shipping of the log, no timers, no backup. The scripts
+# refuse to write. Two servers that both ship their log to one repository would leave it
+# with two histories, and a later restore could follow the wrong one.
+backup_read_only: false

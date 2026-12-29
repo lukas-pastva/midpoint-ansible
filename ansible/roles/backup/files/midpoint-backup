@@ -14,6 +14,12 @@ case "$type" in
   *) echo "usage: $0 full|diff|incr" >&2; exit 2 ;;
 esac
 
+if [ "${REPOSITORY_READ_ONLY:-0}" = 1 ]; then
+  echo "This server only reads the backup repository: it is a copy restored from another server's" >&2
+  echo "backups, and that server still owns them. Nothing is backed up from here." >&2
+  exit 2
+fi
+
 exec 9> /run/midpoint-backup.lock
 flock -n 9 || { echo "another backup is running, this one is skipped"; exit 75; }
 cd /

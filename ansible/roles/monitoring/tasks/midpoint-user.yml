@@ -34,6 +34,8 @@
     status_code: [200, 401]
   register: monitoring_exporter_login
   changed_when: false
+  # a read, so that a dry run knows whether the user is there
+  check_mode: false
   no_log: true
 
 - name: Create the role and the user in midPoint

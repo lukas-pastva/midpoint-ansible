@@ -16,6 +16,8 @@
     MP_MEM_MAX: "{{ midpoint_mem_max }}"
   register: midpoint_unit
   changed_when: false
+  # it only prints the unit; without it a dry run would compare the unit on the server with nothing
+  check_mode: false
   failed_when: "midpoint_unit.rc != 0 or 'ExecStart=' not in midpoint_unit.stdout"
 
 - name: Systemd unit

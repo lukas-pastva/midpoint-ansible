@@ -61,6 +61,8 @@
     chdir: /
   register: backup_pending_restart
   changed_when: false
+  # a read, so that a dry run does not announce a restart that a real run would not make
+  check_mode: false
 
 - name: Restart PostgreSQL once, to switch the shipping of the log on
   when: backup_pending_restart.stdout | trim != '0'

@@ -239,11 +239,17 @@ The same three playbooks run as jobs, with nothing changed in the repository:
   without the path of the key.
 - **Credential:** a Machine credential with the SSH key of `root`.
 - **Job templates:** one for each playbook. The two that change something prompt for the job
-  type, so *Check* gives the plan, and for variables (`disk_space_…`).
+  type, so *Check* gives the plan, for variables (`disk_space_…`) and for the limit.
 - **A workflow** for each of the two: the job as *Check* → an approval → the job as *Run*.
   Whoever approves reads the plan in the output of the first step. Variables given when the
   workflow starts reach both jobs. A plan that fails (nothing old enough to delete, a guard that
   refuses) ends the workflow before anybody is asked.
+- **Started by the alert:** name the hosts of the inventory as the monitoring names the servers
+  (the label `instance`), and whatever receives the disk alert can start the right workflow for
+  that one server: `POST /api/v2/workflow_job_templates/<id>/launch/` with
+  `{"limit": "<instance>"}`, the workflow chosen by the alert's `mountpoint`. Give it the token of
+  a user whose only right is *Execute* on the two workflows; such a user cannot approve. The
+  alert then prepares the plan and a person decides.
 
 The stock execution environment is enough: the playbooks use `ansible.builtin` only.
 
@@ -332,6 +338,7 @@ The three disk playbooks, on the same server and the same day, with midPoint run
 | Database after | the 480 000 deltas and 240 000 references of those events gone with them, no orphans; the 20 000 events inside the retention and the 404 real ones untouched; audit tables 761 MB before and after, as described above |
 | Guards | refused: a server where the biggest table is not audit; a cut-off inside the retention; a second run with nothing old left (ends with whom to ask); PostgreSQL stopped. A run whose export file could not be found stopped before deleting anything |
 | PostgreSQL stopped for a few seconds | midPoint logged warnings from its connection pool and answered `UP` again as soon as the database was back, without a restart |
+| Started by the alert | the file system of the logs filled to 91 % with made-up rotated logs: `MidpointHostDiskAlmostFull` fired after its 5 minutes; a webhook of Alertmanager started the workflow for logs, for that server only, with the token of a user who may start the two workflows and nothing else (approving with that token: refused); the plan listed 11 files, 2640 MB; an e-mail said that it waits for an approval; after the approval the run deleted them (91 % → 3 %) and the alert cleared. Under ten minutes from the full disk to the empty one, six of them the alert's own waiting |
 | As jobs in Ascender 25.7.3 | from a Kubernetes cluster elsewhere, with its stock execution environment (ansible-core 2.16): the report ran; the workflow for logs showed the plan (one made-up file of 200 MB, nothing changed), waited, and after the approval deleted the file (10 % → 3 %); a denied approval left the file where it was; a variable given at the start (`disk_space_rotated_keep_days`) showed in the plan; the workflow for audit, with nothing old on the server, stopped at its plan and asked nobody |
 
 The old logs and audit records of that test were made up for it (files with the names midPoint's
@@ -343,7 +350,8 @@ space, audit tables of a real size (the batch size and pause are the runbook's, 
 hundreds of millions of rows is not known), partitioned audit tables (there dropping a partition
 is the way), and a database on a host of its own. In Ascender: the workflow for audit beyond its
 plan, the time-out of an approval, a login other than `root`, and AWX itself (Ascender is a fork
-of it; the jobs were started and approved through the API, not by hand in the web interface).
+of it), and approving by hand in the web interface (a job was started there; the approvals were
+given through the API).
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint

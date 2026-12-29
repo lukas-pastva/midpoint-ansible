@@ -16,3 +16,11 @@
     name: prometheus-agent
     state: restarted
     daemon_reload: true
+
+# not in a dry run before the first installation: there is no unit to restart yet
+- name: Restart alloy
+  ansible.builtin.systemd_service:
+    name: alloy
+    state: restarted
+    daemon_reload: true
+  when: not (monitoring_alloy_missing | default(false))

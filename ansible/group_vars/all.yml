@@ -46,6 +46,10 @@ monitoring_remote_write_username: ""   # HTTP Basic; the password comes from the
 monitoring_instance: "{{ inventory_hostname }}"
 monitoring_labels: {}
 monitoring_scrape_interval: 1m
+# Logs, off until there is an address: the log of midPoint, of PostgreSQL and of nginx and the
+# journal of the server, sent to Loki under the instance name and labels of the metrics and with
+# the same user and password. See "Logs" in the README.
+monitoring_logs_url: ""                # for example https://logs.example.com/loki/api/v1/push
 # node_exporter also publishes metrics that scripts on the server write into this directory
 # (the backup scripts do)
 monitoring_textfile_dir: /var/lib/node_exporter/textfile
@@ -53,6 +57,8 @@ midpoint_exporter_username: exporter
 midpoint_exporter_version: "0.2.1"
 node_exporter_version: "1.13.1"
 prometheus_version: "3.17.0"
+# not 1.23.0: its journal reader crashes on Enterprise Linux 10 (github.com/grafana/alloy/issues/8046)
+alloy_version: "1.22.1"
 
 monitoring_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}"
 monitoring_download_dir: /opt/monitoring-dist
@@ -60,6 +66,12 @@ monitoring_midpoint_url: "http://127.0.0.1:{{ midpoint_http_port }}/midpoint"
 monitoring_node_exporter_port: 9100
 monitoring_midpoint_exporter_port: 9740
 monitoring_agent_port: 9095
+monitoring_alloy_port: 12345
+# the release of Alloy is one zip per platform, next to a file with the checksums of all of them;
+# the zip holds one file, named like the zip
+monitoring_alloy_url: "https://github.com/grafana/alloy/releases/download/v{{ alloy_version }}"
+monitoring_alloy_binary: "alloy-linux-{{ monitoring_arch }}"
+monitoring_alloy_archive: "alloy-{{ alloy_version }}.linux-{{ monitoring_arch }}"
 monitoring_exporter_archive: "midpoint-exporter-{{ midpoint_exporter_version }}.linux-{{ monitoring_arch }}"
 # every release publishes sha256sums.txt next to its archives; the download is checked against it
 monitoring_releases:

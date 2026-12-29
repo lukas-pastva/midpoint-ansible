@@ -21,6 +21,7 @@ automated against it.
 | Network | only SSH is reachable, and only from the networks you name; midPoint through an SSH tunnel |
 | Optional | a TLS proxy on port 8443 for one named caller, for example a reverse proxy or an ingress somewhere else (see *Behind a reverse proxy*) |
 | Optional | monitoring: metrics of midPoint and of the server, pushed to a Prometheus elsewhere (see *Monitoring*) |
+| Optional | logs: the log of midPoint, of PostgreSQL and of nginx and the journal of the server, pushed to a Loki elsewhere (see *Logs*) |
 | Optional | backups: the database with pgBackRest, restorable to any moment, and the midPoint home with restic, both encrypted, to an S3 bucket or a mounted share, with a restore test that runs every week (see *Backups*) |
 | For the day the server is lost | `restore.yml`: a new server, installed by the same playbook, gets the database and the midPoint home back from the backups and starts midPoint on them. Also the way to a copy for a rehearsal (see *Restoring onto another server*) |
 | For a new release | `upgrade.yml`: a maintenance release of midPoint, with ninja and in the order of the upgrade guide, checked before and after (see *Upgrading midPoint*) |
@@ -42,7 +43,8 @@ ansible/    site.yml and six roles that install; playbooks for a disk that is fi
   roles/postgresql    PostgreSQL server
   roles/midpoint      Java, the distribution, database and schema, config.xml, systemd unit
   roles/proxy         optional: nginx with TLS in front of midPoint (off by default)
-  roles/monitoring    optional: node_exporter, midpoint-exporter and a Prometheus agent (off by default)
+  roles/monitoring    optional: node_exporter, midpoint-exporter and a Prometheus agent; Grafana Alloy
+                      for the logs (off by default)
   roles/backup        optional: pgBackRest, restic, their timers, the restore test (off by default)
   roles/disk_space    what disk-report.yml, disk-free-logs.yml and disk-free-audit.yml do
 ```
@@ -169,6 +171,52 @@ the read-only role that comes with the exporter, through the REST API, with the 
 of `administrator`. That works on a fresh installation. Once that password has been changed the
 playbook cannot create the user any more; if it then finds that the exporter cannot log in, it
 stops and says what to do by hand.
+
+### Logs
+
+With an address to send them to, the same role installs a fourth service,
+[Grafana Alloy](https://grafana.com/docs/alloy/latest/), which reads the logs of the server and
+pushes them to [Loki](https://grafana.com/oss/loki/). Again nothing has to reach in.
+
+```hcl
+# infra/terraform.tfvars, next to the monitoring_* lines above
+  monitoring_logs_url = "https://logs.example.com/loki/api/v1/push"
+```
+
+| Source | What is read | What a record is |
+|---|---|---|
+| `midpoint` | `/opt/midpoint/var/log/midpoint.log` | a line that starts with a date, with the lines of a stack trace under it |
+| `postgresql` | the log files in the data directory | a line with a time and a level, with the `DETAIL`, `HINT`, `CONTEXT` and `STATEMENT` lines under it |
+| `nginx` | `access.log` and `error.log`, when the proxy is on | a line |
+| `journal` | everything systemd keeps: the services, the backups, sshd and sudo, the kernel | a message, with its unit as a label |
+
+Every record carries the `instance` and the labels of the metrics, so a dashboard can put the
+log of a midPoint under its graphs, and a `source`. Where the record states a level, it becomes
+a label in the same five words whatever the source (`DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`:
+PostgreSQL's `LOG` is `INFO`, the journal's `err` is `ERROR`), so that
+`{instance="midpoint.example.com", level=~"ERROR|FATAL"}` is everything that went wrong on that
+server. The time of a record is the time written in it, not the time it was read: what is sent
+late (the first run, a receiver that was away) still lands where it happened.
+
+Worth knowing:
+
+- **The same user and password as the metrics.** The collector reads the password file of the
+  agent; put the push path of Loki behind the same login as the remote write path and one
+  credential per server covers both.
+- **The collector may read every file and change none.** It runs as its own user `alloy` with
+  one capability, `CAP_DAC_READ_SEARCH`, on a file system that is read-only for it. The log of
+  PostgreSQL lies inside the data directory, where PostgreSQL lets nobody but `postgres` in, so
+  membership in a few groups would not have been enough.
+- **A receiver that is away loses nothing for about an hour.** A batch is retried that long
+  and reading waits meanwhile; the logs stay on the disk and the collector remembers how far
+  it got (`/var/lib/alloy`).
+- **Loki has to be asked for old records that arrived late.** By default a query for anything
+  older than three hours does not ask the ingester, so a backlog stays invisible until it is
+  written to storage. `query_ingesters_within: 0` on the Loki side shows it at once.
+- **Alloy is 1.22.1 on purpose.** The journal reader of 1.23.0 crashes on Enterprise Linux 10
+  ([grafana/alloy#8046](https://github.com/grafana/alloy/issues/8046)); it did here.
+- **What the disk playbooks delete stays readable in Loki** for as long as Loki keeps it, which
+  makes the decision to free space taken by old logs an easier one.
 
 ## Backups
 
@@ -507,7 +555,8 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
   `/etc/midpoint-exporter/midpoint-password`, readable by the exporter only. Never leaves the server.
 - **Password of the remote write receiver** (monitoring): given in the environment of one run of
   the playbook, kept on the server in `/etc/prometheus-agent/remote-write-password`, readable
-  by the agent only. You may also put it there yourself.
+  by the agent and, when the logs are sent out too, by the log collector, which uses the same
+  one. You may also put it there yourself.
 - **Keys of the bucket and the two passphrases of the backups**: given in the environment of
   one run of the playbook, kept on the server in `/etc/pgbackrest/conf.d/secrets.conf` (root and
   `postgres`) and in `/etc/midpoint-backup/` (root only). The passphrases have to exist somewhere
@@ -566,6 +615,11 @@ midPoint 4.11.2 with a 1536 MB heap.
 | Memory on the 4 GB server | midPoint about 1.5 GB, 1.5 GB still available |
 | Monitoring role, first run | node_exporter 1.13.1, midpoint-exporter 0.2.1 and Prometheus 3.17.0 as an agent installed; role and user `exporter` created in midPoint; all six collectors of the exporter read midPoint; the receiver (Prometheus behind an ingress with HTTP Basic) accepted the samples, none refused; a second run changes nothing |
 | What arrives | about 150 series of midPoint and 680 of the server, under one `instance`; the three services together take about 140 MB of memory |
+| Logs, first run (29 December) | Alloy 1.22.1 installed and checked against its checksum; Loki 3.7 behind an ingress with HTTP Basic took the batches, none refused; midPoint and PostgreSQL were not restarted; a second run and a dry run change nothing. Alloy 1.23.0, tried first, crashed in its journal reader on every start |
+| Which logs arrive | midPoint (its 14 records of the day, each at the time written in it, with `WARN` and `INFO`), PostgreSQL (one stream per file; `INFO`, `ERROR` and `FATAL`, a `FATAL` of seven hours before at its own time), nginx access and error, the journal by unit |
+| A line written on the server | a marker written with `logger` was in Loki, under the instance of the server and with its level, within 12 seconds |
+| The public door | with the login only the push path answers (every other path of Loki: 404); a wrong password: 401 |
+| The collector | runs as `alloy` with the one capability and nothing else; about 215 MB of memory |
 | Disk alert, for real | the 3 GB file system of the midPoint home filled to 87 %: `MidpointHostDiskUsageHigh` fired after its 10 minutes and was delivered by e-mail; filled to 93 %: `MidpointHostDiskAlmostFull` fired after its 5 minutes; files removed: both resolved. midPoint stayed up, no error in its log |
 
 The three disk playbooks, on the same server and the same day, with midPoint running:
@@ -668,7 +722,11 @@ Not tested: RHEL-family 9 (the playbook has a step for it that did not run here)
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint
 through the ingress (only the login page was loaded that way), the monitoring role on arm64, and
 its path for a midPoint whose administrator password has already been changed (it then stops and
-says what to do by hand). The image used has SELinux in
+says what to do by hand). Of the logs: a stack trace of midPoint on this server (its log had
+none that day), the rotation of midPoint's log at midnight and the disk playbook emptying it
+while the collector reads it, a receiver that stays away for longer than the hour, and the
+history of PostgreSQL's log before the first run (part of it was refused, because two files
+were then read into one stream). The image used has SELinux in
 permissive mode, so neither the labelling step nor the SELinux switch for nginx has been proven
 under enforcing.
 

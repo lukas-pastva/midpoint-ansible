@@ -1,0 +1,149 @@
+---
+# The logs of this server, sent out the way the metrics are: a fourth small service, Grafana
+# Alloy, reads them and pushes them to Loki. It sends the log of midPoint, the log of PostgreSQL,
+# the two logs of nginx when the proxy is on, and the journal of the server.
+- name: Tool to unpack the release of Alloy
+  ansible.builtin.dnf:
+    name: unzip
+    state: present
+
+- name: User the collector runs as
+  ansible.builtin.user:
+    name: alloy
+    system: true
+    create_home: false
+    shell: /sbin/nologin
+
+# The name of the zip does not carry the version, so the copy kept here does: a new version is
+# a new download and replaces the binary.
+- name: Download and check the archive of Alloy
+  ansible.builtin.get_url:
+    url: "{{ monitoring_alloy_url }}/{{ monitoring_alloy_binary }}.zip"
+    dest: "{{ monitoring_download_dir }}/{{ monitoring_alloy_archive }}.zip"
+    checksum: "sha256:{{ monitoring_alloy_url }}/SHA256SUMS"
+    owner: root
+    group: root
+    mode: "0644"
+  register: monitoring_alloy_download
+
+# A dry run on a server that has no Alloy yet cannot unpack or start what it did not download;
+# it leaves those steps out.
+- name: Is this a dry run before the first installation
+  ansible.builtin.set_fact:
+    monitoring_alloy_missing: "{{ ansible_check_mode and monitoring_alloy_download is changed }}"
+
+- name: Directory for this version of Alloy
+  ansible.builtin.file:
+    path: "{{ monitoring_download_dir }}/{{ monitoring_alloy_archive }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Unpack the archive of Alloy
+  ansible.builtin.unarchive:
+    src: "{{ monitoring_download_dir }}/{{ monitoring_alloy_archive }}.zip"
+    dest: "{{ monitoring_download_dir }}/{{ monitoring_alloy_archive }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "{{ monitoring_download_dir }}/{{ monitoring_alloy_archive }}/{{ monitoring_alloy_binary }}"
+  when: not monitoring_alloy_missing
+
+- name: Install the binary of Alloy
+  ansible.builtin.copy:
+    src: "{{ monitoring_download_dir }}/{{ monitoring_alloy_archive }}/{{ monitoring_alloy_binary }}"
+    dest: /usr/local/bin/alloy
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  when: not monitoring_alloy_missing
+  notify: Restart alloy
+
+- name: Directories of the collector
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: alloy
+    mode: "0750"
+  loop:
+    - { path: /etc/alloy, owner: root }
+    # where it remembers how far it has read every file and the journal
+    - { path: /var/lib/alloy, owner: alloy }
+
+# The logs carry the time of the server without saying which zone it is.
+- name: Which time zone the server keeps
+  ansible.builtin.stat:
+    path: /etc/localtime
+  register: monitoring_localtime
+
+- name: Configuration of the collector
+  ansible.builtin.template:
+    src: config.alloy.j2
+    dest: /etc/alloy/config.alloy
+    owner: root
+    group: alloy
+    mode: "0640"
+    validate: /usr/local/bin/alloy validate %s
+  vars:
+    monitoring_logs_timezone: >-
+      {{ (monitoring_localtime.stat.lnk_source | default('')) | regex_replace('^.*/zoneinfo/', '') | default('UTC', true) }}
+  notify: Restart alloy
+
+- name: Unit of the collector
+  ansible.builtin.template:
+    src: alloy.service.j2
+    dest: /etc/systemd/system/alloy.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart alloy
+
+- name: Apply what changed before the collector is checked
+  ansible.builtin.meta: flush_handlers
+
+- name: Run the collector now and after a reboot
+  ansible.builtin.systemd_service:
+    name: alloy
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not monitoring_alloy_missing
+
+# The proof that the whole way works: the receiver has just taken a batch of lines. This run
+# itself writes into the journal, so there is always something new to send.
+- name: Wait until the receiver accepts log lines from this server
+  ansible.builtin.shell: |
+    set -o pipefail
+    read_counters() {
+      curl -s http://127.0.0.1:{{ monitoring_alloy_port }}/metrics | awk '
+        /^loki_write_request_duration_seconds_count/ {
+          if ($0 ~ /status_code="2[0-9][0-9]"/) taken += $NF; else refused += $NF
+        }
+        /^loki_write_dropped_entries_total/ { dropped += $NF }
+        END { printf "%d %d %d\n", taken, refused, dropped }'
+    }
+    read -r before _ _ < <(read_counters)
+    for _ in $(seq 1 36); do
+      sleep 5
+      read -r taken refused dropped < <(read_counters)
+      since="since the collector started: $taken batches taken, $refused refused, $dropped lines given up"
+      if [ "$taken" -gt "$before" ]; then
+        echo "the receiver has just taken $((taken - before)) batches of log lines; $since"
+        exit 0
+      fi
+    done
+    echo "the receiver took nothing in 3 minutes; $since"
+    journalctl -u alloy --no-pager -n 5 -o cat | cut -c1-300
+    exit 1
+  args:
+    executable: /bin/bash
+  register: monitoring_logs_sent
+  changed_when: false
+
+- name: Show it
+  ansible.builtin.debug:
+    msg: "{{ monitoring_logs_sent.stdout }}"
+  when: monitoring_logs_sent.stdout is defined

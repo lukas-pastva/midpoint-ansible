@@ -6,6 +6,8 @@
 #   midpoint-exporter   metrics of midPoint, read over its REST API and actuator
 #   prometheus-agent    Prometheus in agent mode: scrapes the two and sends the samples out by
 #                       remote write, so nothing has to reach in
+#
+# and, when there is an address for them, a fourth that sends the logs out the same way (logs.yml).
 - name: The address of the receiver is required
   ansible.builtin.assert:
     that: monitoring_remote_write_url | length > 0
@@ -203,3 +205,8 @@
 - name: Show it
   ansible.builtin.debug:
     msg: "{{ monitoring_sent.stdout }}"
+
+# --- the logs -----------------------------------------------------------------------------------
+- name: Send the logs of the server out as well
+  ansible.builtin.include_tasks: logs.yml
+  when: monitoring_logs_url | length > 0

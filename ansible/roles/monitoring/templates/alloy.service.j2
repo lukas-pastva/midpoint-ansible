@@ -1,0 +1,36 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Grafana Alloy (reads the logs of this server and sends them to Loki)
+Documentation=https://grafana.com/docs/alloy/latest/
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=alloy
+Group=alloy
+# The logs belong to several users, and the log of PostgreSQL lies inside its data directory,
+# where nobody but postgres may go. This one capability lets the collector read any file; it
+# can change none (the file system is read-only for it, but for its own directory).
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+ExecStart=/usr/local/bin/alloy run /etc/alloy/config.alloy \
+    --storage.path=/var/lib/alloy \
+    --server.http.listen-addr=127.0.0.1:{{ monitoring_alloy_port }} \
+    --disable-reporting
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10s
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/alloy
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

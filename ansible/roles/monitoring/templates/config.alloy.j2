@@ -1,0 +1,247 @@
+// {{ ansible_managed }}
+// Grafana Alloy reads the logs of this server and pushes them to Loki. Every record goes out
+// under the instance name and labels of the metrics, with a source (midpoint, postgresql, nginx,
+// journal) and, where the record states one, a level in the same five words whatever the source:
+// DEBUG, INFO, WARN, ERROR, FATAL. The time of a record is the time written in it, read as
+// {{ monitoring_logs_timezone }}, the zone of this server.
+
+logging {
+  level = "warn"
+}
+
+// --- midPoint -----------------------------------------------------------------------------------
+// A record starts with a date; the lines of a stack trace under it belong to it.
+local.file_match "midpoint" {
+  path_targets = [{ __path__ = {{ (midpoint_home ~ '/log/midpoint.log') | to_json }}, source = "midpoint" }]
+}
+
+loki.source.file "midpoint" {
+  targets    = local.file_match.midpoint.targets
+  forward_to = [loki.process.midpoint.receiver]
+}
+
+loki.process "midpoint" {
+  forward_to = [loki.write.out.receiver]
+
+  stage.multiline {
+    firstline     = `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} `
+    max_wait_time = "3s"
+    max_lines     = 500
+  }
+  stage.regex {
+    expression = `^(?P<time>\S+ \S+) \[[^\]]*\] \[.*?\] (?P<level>TRACE|DEBUG|INFO|WARN|ERROR) `
+  }
+  stage.timestamp {
+    source   = "time"
+    format   = "2006-01-02 15:04:05,000"
+    location = {{ monitoring_logs_timezone | to_json }}
+  }
+  stage.labels {
+    values = { level = "" }
+  }
+  stage.label_drop {
+    values = ["filename"]
+  }
+}
+
+// --- PostgreSQL ---------------------------------------------------------------------------------
+// The log lies inside the data directory. A record starts with a time, the process and a level
+// (the prefix the packages set: %m [%p]); DETAIL, HINT, CONTEXT and STATEMENT lines and the
+// further lines of a long statement belong to the record above them.
+local.file_match "postgresql" {
+  path_targets = [{ __path__ = {{ (postgresql_data ~ '/log/*.log') | to_json }}, source = "postgresql" }]
+}
+
+loki.source.file "postgresql" {
+  targets    = local.file_match.postgresql.targets
+  forward_to = [loki.process.postgresql.receiver]
+}
+
+loki.process "postgresql" {
+  forward_to = [loki.write.out.receiver]
+
+  // One stream per file (the packages keep one per day of the week): after a pause two of them
+  // may wait to be read, and what goes to one stream has to arrive in the order of time.
+  stage.regex {
+    source     = "filename"
+    expression = `(?P<file>[^/]+)\.log$`
+  }
+  stage.labels {
+    values = { file = "" }
+  }
+  stage.multiline {
+    firstline     = `^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \S+ \[\d+\] (LOG|INFO|NOTICE|WARNING|ERROR|FATAL|PANIC|DEBUG\d?):`
+    max_wait_time = "3s"
+    max_lines     = 500
+  }
+  stage.match {
+    selector = `{source="postgresql"} |~ "^\\S+ \\S+ \\S+ \\[\\d+\\] [A-Z]+\\d?:"`
+
+    stage.regex {
+      expression = `^(?P<time>\S+ \S+) \S+ \[\d+\] (?P<level>[A-Z]+)\d?:`
+    }
+    stage.timestamp {
+      source   = "time"
+      format   = "2006-01-02 15:04:05.000"
+      location = {{ monitoring_logs_timezone | to_json }}
+    }
+    // LOG is what PostgreSQL calls a message for the administrator
+    stage.template {
+      source   = "level"
+      template = {% raw %}`{{ if or (eq .Value "LOG") (eq .Value "NOTICE") }}INFO{{ else if eq .Value "WARNING" }}WARN{{ else if eq .Value "PANIC" }}FATAL{{ else }}{{ .Value }}{{ end }}`{% endraw %}
+
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+  }
+  stage.label_drop {
+    values = ["filename"]
+  }
+}
+{% if midpoint_proxy_enabled | bool %}
+
+// --- nginx in front of midPoint ---------------------------------------------------------------
+local.file_match "nginx" {
+  path_targets = [
+    { __path__ = "/var/log/nginx/access.log", source = "nginx", file = "access" },
+    { __path__ = "/var/log/nginx/error.log", source = "nginx", file = "error" },
+  ]
+}
+
+loki.source.file "nginx" {
+  targets    = local.file_match.nginx.targets
+  forward_to = [loki.process.nginx.receiver]
+}
+
+loki.process "nginx" {
+  forward_to = [loki.write.out.receiver]
+
+  // a request: address - user [time] "request" status ...
+  stage.match {
+    selector = `{file="access"}`
+
+    stage.regex {
+      expression = `^\S+ \S+ \S+ \[(?P<time>[^\]]+)\] `
+    }
+    stage.timestamp {
+      source = "time"
+      format = "02/Jan/2006:15:04:05 -0700"
+    }
+  }
+  // an error: time [level] process: message
+  stage.match {
+    selector = `{file="error"} |~ "^\\S+ \\S+ \\[[a-z]+\\] "`
+
+    stage.regex {
+      expression = `^(?P<time>\S+ \S+) \[(?P<level>[a-z]+)\] `
+    }
+    stage.timestamp {
+      source   = "time"
+      format   = "2006/01/02 15:04:05"
+      location = {{ monitoring_logs_timezone | to_json }}
+    }
+    stage.template {
+      source   = "level"
+      template = {% raw %}`{{ if eq .Value "error" }}ERROR{{ else if eq .Value "warn" }}WARN{{ else if eq .Value "debug" }}DEBUG{{ else if or (eq .Value "notice") (eq .Value "info") }}INFO{{ else }}FATAL{{ end }}`{% endraw %}
+
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+  }
+  stage.label_drop {
+    values = ["filename"]
+  }
+}
+{% endif %}
+
+// --- the journal ---------------------------------------------------------------------------------
+// Everything systemd keeps: the services (midPoint before its own log starts, the backups, the
+// exporters), sshd and sudo, the kernel. The unit becomes a label; the sessions of people and of
+// Ansible share one, or there would be a new label value for every login.
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    regex         = `session-\d+\.scope`
+    target_label  = "unit"
+    replacement   = "session.scope"
+  }
+  rule {
+    source_labels = ["__journal__transport"]
+    regex         = "kernel"
+    target_label  = "unit"
+    replacement   = "kernel"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    regex         = "emerg|alert|crit"
+    target_label  = "level"
+    replacement   = "FATAL"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    regex         = "err"
+    target_label  = "level"
+    replacement   = "ERROR"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    regex         = "warning"
+    target_label  = "level"
+    replacement   = "WARN"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    regex         = "notice|info"
+    target_label  = "level"
+    replacement   = "INFO"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    regex         = "debug"
+    target_label  = "level"
+    replacement   = "DEBUG"
+  }
+}
+
+loki.source.journal "journal" {
+  // on the first start: the last day; later from where it stopped
+  max_age       = "24h"
+  relabel_rules = loki.relabel.journal.rules
+  labels        = { source = "journal" }
+  forward_to    = [loki.write.out.receiver]
+}
+
+// --- out ------------------------------------------------------------------------------------------
+{% set labels = {'instance': monitoring_instance} | combine(monitoring_labels) %}
+loki.write "out" {
+  endpoint {
+    url = {{ monitoring_logs_url | to_json }}
+{% if monitoring_remote_write_username | length > 0 %}
+
+    // the user and the password of the metrics
+    basic_auth {
+      username      = {{ monitoring_remote_write_username | to_json }}
+      password_file = "/etc/prometheus-agent/remote-write-password"
+    }
+{% endif %}
+
+    // A receiver that does not answer is tried again for about an hour before a batch is given
+    // up. Reading waits meanwhile, so nothing is skipped: the logs stay on the disk.
+    min_backoff_period  = "1s"
+    max_backoff_period  = "1m"
+    max_backoff_retries = 60
+  }
+  external_labels = {
+{% for name, value in labels | dictsort %}
+    {{ name | to_json }} = {{ value | string | to_json }},
+{% endfor %}
+  }
+}

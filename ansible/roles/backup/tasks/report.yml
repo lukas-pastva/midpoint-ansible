@@ -1,0 +1,15 @@
+---
+# What backups there are, how old, and whether the write-ahead log keeps arriving. Reads only.
+- name: Bring the metrics up to date
+  ansible.builtin.command: /usr/local/sbin/midpoint-backup-metrics
+  changed_when: false
+  failed_when: false
+
+- name: State of the backups
+  ansible.builtin.command: /usr/local/sbin/midpoint-backup-report
+  register: backup_report
+  changed_when: false
+
+- name: Show it
+  ansible.builtin.debug:
+    msg: "{{ backup_report.stdout_lines }}"

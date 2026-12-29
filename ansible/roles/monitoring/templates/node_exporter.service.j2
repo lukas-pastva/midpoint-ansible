@@ -8,7 +8,8 @@ After=network-online.target
 [Service]
 User=node_exporter
 Group=node_exporter
-ExecStart=/usr/local/bin/node_exporter --web.listen-address=127.0.0.1:{{ monitoring_node_exporter_port }}
+ExecStart=/usr/local/bin/node_exporter --web.listen-address=127.0.0.1:{{ monitoring_node_exporter_port }} \
+    --collector.textfile.directory={{ monitoring_textfile_dir }}
 Restart=on-failure
 RestartSec=10s
 

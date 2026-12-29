@@ -1,0 +1,41 @@
+---
+# A backup now, outside the timers: before an upgrade, before a risky change, after the
+# keystore changed. midPoint keeps running.
+#
+#   ansible-playbook backup-now.yml                        # differential
+#   ansible-playbook backup-now.yml -e backup_type=full
+- name: Back the midPoint server up now
+  hosts: midpoint
+  become: true
+  gather_facts: false
+  vars:
+    backup_type: diff
+  tasks:
+    - name: Only these kinds exist
+      ansible.builtin.assert:
+        that: backup_type in ['full', 'diff', 'incr']
+        fail_msg: "backup_type is full, diff or incr."
+        quiet: true
+
+    - name: Backup of the database and of the midPoint home
+      ansible.builtin.command: "/usr/local/sbin/midpoint-backup {{ backup_type }}"
+      async: "{{ backup_first_timeout | default(14400) }}"
+      poll: 15
+      register: backup_now
+      changed_when: true
+      failed_when: false
+
+    - name: Show what it said
+      ansible.builtin.debug:
+        msg: "{{ backup_now.stdout_lines | default([]) + backup_now.stderr_lines | default([]) }}"
+
+    - name: Both parts were backed up
+      ansible.builtin.assert:
+        that: backup_now.rc == 0
+        fail_msg: "The backup ended with an error (exit code {{ backup_now.rc }}); see above."
+        quiet: true
+
+    - name: Report on the backups
+      ansible.builtin.include_role:
+        name: backup
+        tasks_from: report

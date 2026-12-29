@@ -21,6 +21,7 @@ automated against it.
 | Network | only SSH is reachable, and only from the networks you name; midPoint through an SSH tunnel |
 | Optional | a TLS proxy on port 8443 for one named caller, for example a reverse proxy or an ingress somewhere else (see *Behind a reverse proxy*) |
 | Optional | monitoring: metrics of midPoint and of the server, pushed to a Prometheus elsewhere (see *Monitoring*) |
+| Optional | backups: the database with pgBackRest, restorable to any moment, and the midPoint home with restic, both encrypted, to an S3 bucket or a mounted share, with a restore test that runs every week (see *Backups*) |
 | For the day a disk fills up | three playbooks: a report that changes nothing, one that frees space taken by logs, one that deletes audit records older than the retention (see *When a disk fills up*) |
 
 ```text
@@ -33,12 +34,13 @@ automated against it.
 
 ```text
 infra/      OpenTofu for Hetzner Cloud: server, data volume, firewall; writes ansible/inventory.yml
-ansible/    site.yml and five roles that install; three playbooks for a disk that is filling up
+ansible/    site.yml and six roles that install; playbooks for a disk that is filling up and for the backups
   roles/storage       volume group, logical volumes, XFS, mounts
   roles/postgresql    PostgreSQL server
   roles/midpoint      Java, the distribution, database and schema, config.xml, systemd unit
   roles/proxy         optional: nginx with TLS in front of midPoint (off by default)
   roles/monitoring    optional: node_exporter, midpoint-exporter and a Prometheus agent (off by default)
+  roles/backup        optional: pgBackRest, restic, their timers, the restore test (off by default)
   roles/disk_space    what disk-report.yml, disk-free-logs.yml and disk-free-audit.yml do
 ```
 
@@ -165,6 +167,126 @@ of `administrator`. That works on a fresh installation. Once that password has b
 playbook cannot create the user any more; if it then finds that the exporter cannot log in, it
 stops and says what to do by hand.
 
+## Backups
+
+Off by default. Switched on, the server backs itself up to somewhere that is not the server: an
+S3 bucket, or a directory that is a share mounted from elsewhere.
+
+| What | With what | How often |
+|---|---|---|
+| The database | [pgBackRest](https://pgbackrest.org/): a full backup on Sunday, a differential one on the other nights | nightly |
+| The write-ahead log of the database | pgBackRest, called by PostgreSQL for every finished segment | at least every 5 minutes |
+| The midPoint home (keystore, `config.xml`, the database password, schema extensions, connectors; not the logs) | [restic](https://restic.net/), right after the database | nightly |
+
+- **Any moment, not only last night.** With the log, the database can be restored to any point
+  of the last 14 days (`backup_retention_days`). What is lost when the server dies is what has
+  not been shipped yet: five minutes at most (`backup_archive_timeout`).
+- **The keystore is half of the backup.** midPoint encrypts the passwords and other secrets it
+  stores with the key in `keystore.jceks`. A database restored without that keystore starts,
+  and cannot read them. That is why the two are backed up one after the other by one script.
+- **Encrypted before it leaves.** Both tools encrypt on the server; the bucket holds nothing
+  readable. The two passphrases are therefore as important as the backups: keep them
+  somewhere that is not this server, and do not change them once the first backup exists.
+- **Read from the repository, not from "the script ran".** The metrics and the report list what
+  is in the repositories. A backup that cannot be listed does not count.
+
+Switch it on in the inventory (or in `ansible_vars` of `infra/terraform.tfvars`):
+
+```yaml
+backup_enabled: true
+backup_repository: s3                              # or: directory
+backup_s3_endpoint: fsn1.your-objectstorage.com    # any S3: the host name only
+backup_s3_bucket: my-midpoint-backups              # has to exist
+backup_s3_region: fsn1
+# backup_directory: /mnt/backup                    # for "directory": a share mounted from elsewhere
+```
+
+and give the secrets in the environment of one run; later runs need nothing:
+
+```sh
+BACKUP_S3_KEY=... BACKUP_S3_KEY_SECRET=... \
+BACKUP_CIPHER_PASS=... BACKUP_RESTIC_PASSWORD=... \
+  ansible-playbook site.yml
+```
+
+That run creates the two repositories, switches the shipping of the log on, checks that a
+segment arrives, makes the first backup and shows the state. **It restarts PostgreSQL once**,
+because `archive_mode` cannot be changed any other way; midPoint is not restarted and reconnects
+by itself (it logged warnings from its connection pool and nothing else). To choose the moment
+yourself, run it with `-e backup_postgresql_restart=false`: it then stops and says so.
+
+### The restore test
+
+A backup nobody has restored is a hope. Every Monday (`backup_restore_test_calendar`) the server
+proves its own backups by restoring them:
+
+1. The newest database backup and the log after it are fetched into a directory aside, on
+   another file system than the database, and a second PostgreSQL is started on them. It has no
+   network port, only a socket in a directory nobody else can enter, and it cannot ship a log
+   of its own.
+2. It has to replay the log to its end and open. Then: how old is the newest change in it
+   (more than 30 minutes fails the test: the log is not arriving), is midPoint's data in it, and
+   does PostgreSQL's own corruption check (`pg_amcheck`) pass on every table and index.
+3. The keystore is fetched from restic and has to hold every key that the *restored database*
+   names in its encrypted values. That is the question "could midPoint read its secrets after a
+   restore", answered without starting a midPoint.
+4. Everything is removed. The running database and midPoint are only read.
+
+It ends with lines for a ticket:
+
+```text
+RESTORE TEST PASSED on idm.example.com, 2026-12-29 11:33 UTC, in 8 s.
+Getting the database back took 5 s; on a new server add the time to install it.
+A restore at that moment would have lost the last 69 s.
+```
+
+The same script gives **a copy of the database as it was at a chosen moment**, for the day
+somebody deletes the wrong objects and the answer is not "restore everything":
+
+```sh
+midpoint-restore-test --time "2026-12-29 14:00" --keep   # the copy stays up, reachable by its socket only
+midpoint-restore-test --clean                            # stop it and remove it
+```
+
+### Playbooks and scripts
+
+| Playbook | Script on the server | |
+|---|---|---|
+| `backup-report.yml` | `midpoint-backup-report` | which backups there are and how old, whether the log keeps arriving, the last restore test, the next runs. Changes nothing |
+| `backup-now.yml` | `midpoint-backup full\|diff\|incr` | a backup now: before an upgrade, before a risky change, after the keystore changed |
+| `backup-restore-test.yml` | `midpoint-restore-test` | the restore test, now |
+| | `midpoint-restic ...` | restic with this server's repository and keys, for a person |
+
+Four timers do the regular work: `midpoint-backup-full`, `midpoint-backup-diff`,
+`midpoint-restore-test` and `midpoint-backup-metrics`. None of the three playbooks needs a
+secret, so they run from AWX or Ascender as they are.
+
+### Watching them
+
+With the monitoring role on the same server, the state of the backups travels with the other
+metrics (the scripts write it into the textfile directory of node_exporter):
+`midpoint_backup_last_success_timestamp_seconds{part="database"|"home"}`,
+`midpoint_backup_count`, `midpoint_backup_repository_up`, `midpoint_backup_wal_pending_files`,
+`midpoint_backup_wal_archived_timestamp_seconds`, `midpoint_backup_restore_test_success` and a
+few more. [midpoint-grafana-dashboards](https://github.com/lukas-pastva/midpoint-grafana-dashboards)
+has seven alerts on them (a backup older than 26 hours, no backup at all, a repository that
+cannot be read, a log that is not shipped, a restore test that failed or has not passed for 8
+days, a state that is no longer reported) and a *Backups* row on the *Server* dashboard.
+
+**When the bucket cannot be reached**, PostgreSQL keeps the unsent log next to the database and
+tries again; an alert fires after half an hour. Past 1 GB (`backup_archive_queue_max`) pgBackRest
+drops the unsent log instead of letting it fill the file system and stop the database: midPoint
+stays up, restoring to a moment inside the gap is lost, and the next backup starts a new
+unbroken stretch.
+
+### Restoring for real
+
+Not a playbook yet, and not rehearsed on a second server (see *Tested*). On a server installed
+by this playbook with the same settings and secrets, in this order: stop midPoint, stop
+PostgreSQL, `pgbackrest --stanza=midpoint --delta restore` (add `--type=time --target=...` for a
+moment), `midpoint-restic restore latest --tag midpoint-home --target /` for the keystore, `config.xml` and the
+database password, start PostgreSQL and wait until it has replayed the log, start midPoint.
+
 ## When a disk fills up
 
 Two things on a midPoint server grow all the time and cause nearly every "disk full" incident:
@@ -271,6 +393,11 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
 - **Password of the remote write receiver** (monitoring): given in the environment of one run of
   the playbook, kept on the server in `/etc/prometheus-agent/remote-write-password`, readable
   by the agent only. You may also put it there yourself.
+- **Keys of the bucket and the two passphrases of the backups**: given in the environment of
+  one run of the playbook, kept on the server in `/etc/pgbackrest/conf.d/secrets.conf` (root and
+  `postgres`) and in `/etc/midpoint-backup/` (root only). The passphrases have to exist somewhere
+  else too, a password manager for example: they are what makes the bucket readable after the
+  server is gone.
 - **Keystore password**: the distribution's default. Change it before you store anything that
   matters in this midPoint.
 
@@ -297,8 +424,10 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
 
 A certificate from a public authority and publishing midPoint to the internet directly (the
 proxy role is meant for one caller that is given the certificate), telling midPoint about
-`X-Forwarded-*` headers, backups, upgrades of midPoint or PostgreSQL (the playbook installs, it
-does not migrate), more than one midPoint node, tuning of PostgreSQL.
+`X-Forwarded-*` headers, a playbook for a full restore onto a new server (the steps are under
+*Restoring for real*), a bucket that even a compromised server cannot empty (versioning or an
+object lock on the bucket), upgrades of midPoint or PostgreSQL (the playbook installs, it does
+not migrate), more than one midPoint node, tuning of PostgreSQL.
 
 ## Tested
 
@@ -341,7 +470,7 @@ The three disk playbooks, on the same server and the same day, with midPoint run
 | Started by the alert | the file system of the logs filled to 91 % with made-up rotated logs: `MidpointHostDiskAlmostFull` fired after its 5 minutes; a webhook of Alertmanager started the workflow for logs, for that server only, with the token of a user who may start the two workflows and nothing else (approving with that token: refused); the plan listed 11 files, 2640 MB; an e-mail said that it waits for an approval; after the approval the run deleted them (91 % → 3 %) and the alert cleared. Under ten minutes from the full disk to the empty one, six of them the alert's own waiting |
 | As jobs in Ascender 25.7.3 | from a Kubernetes cluster elsewhere, with its stock execution environment (ansible-core 2.16): the report ran; the workflow for logs showed the plan (one made-up file of 200 MB, nothing changed), waited, and after the approval deleted the file (10 % → 3 %); a denied approval left the file where it was; a variable given at the start (`disk_space_rotated_keep_days`) showed in the plan; the workflow for audit, with nothing old on the server, stopped at its plan and asked nobody |
 
-The old logs and audit records of that test were made up for it (files with the names midPoint's
+The old logs and audit records of the disk test were made up for it (files with the names midPoint's
 default log configuration produces, events marked as synthetic) and removed afterwards.
 
 Not tested there: a file system that is really full (77 % was the most; compressing needs room
@@ -352,6 +481,31 @@ is the way), and a database on a host of its own. In Ascender: the workflow for 
 plan, the time-out of an approval, a login other than `root`, and AWX itself (Ascender is a fork
 of it), and approving by hand in the web interface (a job was started there; the approvals were
 given through the API).
+
+The backups, on the same server on 29 December 2026, with midPoint running: pgBackRest 2.60.2,
+restic 0.20.0, a database of 164 MB, the repository in a directory on the server (a stand-in for
+a mounted share).
+
+| What | Result |
+|---|---|
+| First run with backups switched on | 118 tasks, none failed: both repositories created, PostgreSQL restarted once, a log segment seen in the repository, first full backup (164 MB of database, 32 MB in the repository) and first snapshot made, four timers running; a second and third run change nothing |
+| midPoint during the restart of PostgreSQL | not restarted (same process as the day before); warnings from its connection pool, no `ERROR`, health `UP` again within the run |
+| The log | a segment every five minutes or sooner, up to 130 kB each after compression |
+| `backup-now.yml` | a differential backup in two seconds and a second snapshot; the report lists both |
+| Restore test | passed in 8 to 9 seconds: backup fetched and verified, PostgreSQL replayed the log and opened in 5 seconds, 208 objects and the schema number of the running database, `pg_amcheck` clean, the one key the database names found in the restored keystore |
+| The copy | no TCP listener, `archive_mode` off, on a timeline of its own; no trace of it in the repository afterwards |
+| Restore to a moment | a row written three seconds before the chosen moment was in the copy, one written three seconds after was not; `--keep` left the copy up, `--clean` removed it |
+| A damaged backup | 64 bytes overwritten in one file of the backup: the restore test failed on the checksum of that file and the metric went to 0; with the file put back it passed |
+| A keystore that does not fit | a snapshot with a different keystore (made in a private mount namespace, the real home untouched): the test failed with "1 of the 1 keys the restored database names are NOT in the restored keystore" |
+| The repository gone | directory moved away: the backup unit failed, both `midpoint_backup_repository_up` went to 0, PostgreSQL counted failed shipments and kept the segment; directory back: the segment was shipped within a minute, by itself |
+| Guards of the restore test | refused: a working directory on the file system of the database, a path that does not look like its own, a moment in the future |
+| Metrics | 17 series arrived in the Prometheus that already receives this server, under the same `instance` |
+
+Not tested there: an S3 bucket (the role's other kind of repository; the settings are written
+from the documentation of the two tools), a restore onto a second server with midPoint started on
+the result, the expiry of old backups after the retention, the limit on unsent log
+(`backup_archive_queue_max`), a database of a real size (the timings above are for 164 MB), a
+keystore with a changed password, and a midPoint that stores its objects as XML.
 
 Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
 the default 2 GB heap on a larger server, other clouds, a login and work in midPoint

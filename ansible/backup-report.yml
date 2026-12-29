@@ -1,0 +1,14 @@
+---
+# What backups are there, how old are they, does the write-ahead log keep arriving, when did
+# the last restore test run. Changes nothing and can be run at any time.
+#
+#   ansible-playbook backup-report.yml
+- name: The backups of the midPoint server
+  hosts: midpoint
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Report on the backups
+      ansible.builtin.include_role:
+        name: backup
+        tasks_from: report

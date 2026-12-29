@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Restore test of the midPoint backups
+
+[Timer]
+OnCalendar={{ backup_restore_test_calendar }}
+Persistent=true
+
+[Install]
+WantedBy=timers.target

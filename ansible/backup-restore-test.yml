@@ -1,0 +1,30 @@
+---
+# Are the backups worth anything? The newest database backup and the write-ahead log after
+# it are restored from the repository into a directory aside and started as a second PostgreSQL
+# that nothing can reach but the test; the keystore is restored from restic and has to hold
+# the keys that database names. Then everything is removed. The running midPoint and its
+# database are only read.
+#
+#   ansible-playbook backup-restore-test.yml
+- name: Restore the backups of the midPoint server aside and check them
+  hosts: midpoint
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Restore test
+      ansible.builtin.command: /usr/local/sbin/midpoint-restore-test
+      async: "{{ backup_restore_test_timeout | default(3600) | int * 2 }}"
+      poll: 10
+      register: backup_restore_test
+      changed_when: false
+      failed_when: false
+
+    - name: Show what it found
+      ansible.builtin.debug:
+        msg: "{{ backup_restore_test.stdout_lines | default([]) + backup_restore_test.stderr_lines | default([]) }}"
+
+    - name: The test passed
+      ansible.builtin.assert:
+        that: backup_restore_test.rc == 0
+        fail_msg: "The restore test failed; see above. Until it is understood, treat the backups as not proven."
+        quiet: true

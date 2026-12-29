@@ -1,0 +1,45 @@
+#!/bin/bash
+# One backup of this midPoint server: the database with pgBackRest, then the midPoint home
+# (the keystore, config.xml and what else is there) with restic, so that the two always
+# belong together. Started by the timers midpoint-backup-full and midpoint-backup-diff, or
+# by hand:
+#
+#   midpoint-backup full|diff|incr
+set -u -o pipefail
+. /etc/midpoint-backup/backup.conf
+
+type="${1:-diff}"
+case "$type" in
+  full|diff|incr) ;;
+  *) echo "usage: $0 full|diff|incr" >&2; exit 2 ;;
+esac
+
+exec 9> /run/midpoint-backup.lock
+flock -n 9 || { echo "another backup is running, this one is skipped"; exit 75; }
+cd /
+rc=0
+
+# without a full backup to build on, pgBackRest makes a full one whatever was asked for
+echo "=== database: $type backup with pgBackRest, stanza $STANZA"
+if runuser -u postgres -- pgbackrest --stanza="$STANZA" --type="$type" --log-level-console=info backup; then
+  echo "=== database: done"
+else
+  echo "!!! database: the backup FAILED"
+  rc=1
+fi
+
+echo "=== midPoint home: $MIDPOINT_HOME with restic"
+excludes=()
+for dir in $HOME_EXCLUDE; do excludes+=(--exclude "$MIDPOINT_HOME/$dir"); done
+if /usr/local/sbin/midpoint-restic backup --tag midpoint-home "${excludes[@]}" "$MIDPOINT_HOME"; then
+  # old snapshots go only after a new one exists
+  /usr/local/sbin/midpoint-restic forget --quiet --tag midpoint-home --keep-within "${RETENTION_DAYS}d" --keep-last 3 --prune \
+    || { echo "!!! midPoint home: old snapshots could not be removed"; rc=1; }
+  echo "=== midPoint home: done"
+else
+  echo "!!! midPoint home: the backup FAILED"
+  rc=1
+fi
+
+/usr/local/sbin/midpoint-backup-metrics || true
+exit "$rc"

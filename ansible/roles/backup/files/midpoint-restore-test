@@ -1,0 +1,333 @@
+#!/bin/bash
+# The proof that the backups of this midPoint server can be restored, made by restoring them.
+#
+#   1. the newest database backup and the write-ahead log after it are fetched from the
+#      repository into a directory aside, and a second PostgreSQL is started on them: no network
+#      port, a socket only this test can reach, no shipping of its own log
+#   2. it has to replay the log to its end and open; then: how old is the newest change in
+#      it, is midPoint's data there, does PostgreSQL's corruption check pass
+#   3. the midPoint keystore is fetched from the restic repository and has to hold every key
+#      the restored database names in its encrypted values
+#   4. everything is removed again
+#
+# The running database and midPoint are only read. Started by the timer midpoint-restore-test
+# or by hand.
+#
+# The same steps give a copy of the database as it was at a chosen moment, to look into or to
+# take objects from after somebody deleted the wrong ones:
+#
+#   midpoint-restore-test --time "2026-12-29 14:00" --keep    # the copy stays up, on its socket
+#   midpoint-restore-test --clean                             # stop it and remove it
+set -u -o pipefail
+. /etc/midpoint-backup/backup.conf
+
+keep=no clean=no target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep)  keep=yes ;;
+    --clean) clean=yes ;;
+    --time)  target="${2:-}"; shift ;;
+    *) echo "usage: $0 [--time 'YYYY-MM-DD HH:MM[:SS]' (the server's time zone)] [--keep] | --clean" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [ -n "$target" ]; then
+  target_epoch="$(date -d "$target" +%s 2>/dev/null)" || { echo "cannot read the time '$target'" >&2; exit 2; }
+  [ "$target_epoch" -lt "$(date +%s)" ] || { echo "the time '$target' is in the future" >&2; exit 2; }
+  target="$(date -u -d "@$target_epoch" '+%F %T+00')"
+fi
+
+exec 9> /run/midpoint-restore-test.lock
+flock -n 9 || { echo "another restore test is running"; exit 75; }
+cd /
+
+work="$RESTORE_TEST_DIR"
+data="$work/data"
+sock="$work/run"
+home="$work/home"
+pglog="$work/log/postgresql.log"
+port="$RESTORE_TEST_PORT"
+started="$(date +%s)"
+problems=()
+restore_seconds=""
+data_age=""
+
+ok()      { echo "  ok       $*"; }
+bad()     { echo "  FAILED   $*"; problems+=("$*"); }
+skipped() { echo "  skipped  $*"; }
+copy_sql() { runuser -u postgres -- psql -h "$sock" -p "$port" -d "$1" -qAtX -v ON_ERROR_STOP=1 -c "$2" 2>/dev/null; }
+live_sql() { runuser -u postgres -- psql -p "$PGPORT" -d "$1" -qAtX -v ON_ERROR_STOP=1 -c "$2" 2>/dev/null; }
+minutes()  { if [ "$1" -ge 120 ]; then echo "$(( $1 / 60 )) min"; else echo "$1 s"; fi; }
+
+stop_copy() {
+  if [ -f "$data/postmaster.pid" ]; then
+    runuser -u postgres -- "$PGBIN/pg_ctl" -D "$data" -m immediate -w -t 60 stop > /dev/null 2>&1 || true
+  fi
+}
+
+write_metrics() {  # 1 when the test passed, 0 when it did not
+  # a copy as of a chosen moment is not the regular test
+  [ -z "$target" ] || return 0
+  [ -d "$TEXTFILE_DIR" ] || return 0
+  local out="$TEXTFILE_DIR/midpoint_restore_test.prom" now last_success tmp
+  now="$(date +%s)"
+  if [ "$1" = 1 ]; then
+    last_success="$now"
+  else
+    last_success="$(awk '$1 == "midpoint_backup_restore_test_last_success_timestamp_seconds" { print $2 }' "$out" 2>/dev/null)"
+  fi
+  tmp="$(mktemp "$out.XXXXXX")"
+  {
+    echo "# HELP midpoint_backup_restore_test_success Whether the last restore test passed (1) or not (0)."
+    echo "# TYPE midpoint_backup_restore_test_success gauge"
+    echo "midpoint_backup_restore_test_success $1"
+    echo "# HELP midpoint_backup_restore_test_timestamp_seconds When the last restore test ended."
+    echo "# TYPE midpoint_backup_restore_test_timestamp_seconds gauge"
+    echo "midpoint_backup_restore_test_timestamp_seconds $now"
+    echo "# HELP midpoint_backup_restore_test_last_success_timestamp_seconds When a restore test last passed (0: never)."
+    echo "# TYPE midpoint_backup_restore_test_last_success_timestamp_seconds gauge"
+    echo "midpoint_backup_restore_test_last_success_timestamp_seconds ${last_success:-0}"
+    echo "# HELP midpoint_backup_restore_test_duration_seconds How long the last restore test took, clean-up not counted."
+    echo "# TYPE midpoint_backup_restore_test_duration_seconds gauge"
+    echo "midpoint_backup_restore_test_duration_seconds $(( now - started ))"
+    if [ -n "$restore_seconds" ]; then
+      echo "# HELP midpoint_backup_restore_test_restore_seconds How long fetching the backup and replaying the log took."
+      echo "# TYPE midpoint_backup_restore_test_restore_seconds gauge"
+      echo "midpoint_backup_restore_test_restore_seconds $restore_seconds"
+    fi
+    if [ -n "$data_age" ]; then
+      echo "# HELP midpoint_backup_restore_test_data_age_seconds How much older than the start of the test the newest change in the restored database was."
+      echo "# TYPE midpoint_backup_restore_test_data_age_seconds gauge"
+      echo "midpoint_backup_restore_test_data_age_seconds $data_age"
+    fi
+  } > "$tmp"
+  chmod 0644 "$tmp"
+  mv "$tmp" "$out"
+}
+
+finish() {
+  if [ "$keep" = yes ] && [ -f "$data/postmaster.pid" ]; then
+    echo
+    echo "The copy is left running on request. Nothing but this socket reaches it:"
+    echo "  runuser -u postgres -- psql -h $sock -p $port $DB_NAME"
+    echo "Stop it and remove it when you are done:  $0 --clean"
+  else
+    stop_copy
+    rm -rf "$work"
+  fi
+}
+
+verdict() {
+  local took=$(( $(date +%s) - started ))
+  echo
+  if [ "${#problems[@]}" -eq 0 ]; then
+    write_metrics 1
+    echo "RESTORE TEST PASSED on $(hostname -f 2>/dev/null || hostname), $(date -u '+%F %H:%M UTC'), in $(minutes "$took")."
+    [ -n "$restore_seconds" ] && echo "Getting the database back took $(minutes "$restore_seconds"); on a new server add the time to install it."
+    [ -n "$data_age" ] && echo "A restore at that moment would have lost the last $(minutes "$data_age")."
+    exit 0
+  fi
+  write_metrics 0
+  echo "RESTORE TEST FAILED on $(hostname -f 2>/dev/null || hostname), $(date -u '+%F %H:%M UTC'), in $(minutes "$took"):"
+  printf '  - %s\n' "${problems[@]}"
+  echo "Until this is understood, treat the backups as not proven."
+  exit 1
+}
+
+# --- before anything is touched --------------------------------------------------------------
+# the directory is removed with rm -rf at the end: it has to look like ours
+case "$work" in
+  /*/*restore-test*) ;;
+  *) echo "refusing: RESTORE_TEST_DIR ($work) has to be an absolute path, at least two levels deep, with restore-test in its name"; exit 2 ;;
+esac
+parent="$(dirname "$work")"
+mkdir -p "$parent"
+fs_of() { df --output=target "$1" 2>/dev/null | tail -1; }
+for busy in "$PGDATA" "$MIDPOINT_HOME"; do
+  if [ "$(fs_of "$parent")" = "$(fs_of "$busy")" ]; then
+    echo "refusing: $work is on the same file system as $busy; a test must not be able to fill it"
+    exit 2
+  fi
+done
+if [ "$clean" = yes ]; then
+  stop_copy
+  rm -rf "$work"
+  echo "no copy is left in $work"
+  exit 0
+fi
+trap finish EXIT
+stop_copy
+rm -rf "$work"
+
+echo "=== 1. what is in the repository"
+if ! info="$(runuser -u postgres -- pgbackrest --stanza="$STANZA" --output=json --log-level-console=off info 2>&1)" \
+   || [ "$(jq -r '.[0].status.code // 99' <<<"$info" 2>/dev/null)" != 0 ]; then
+  bad "the pgBackRest repository cannot be read or holds no backup: $(jq -r '.[0].status.message // empty' <<<"$info" 2>/dev/null || true)"
+  verdict
+fi
+label="$(jq -r '.[0].backup | max_by(.timestamp.stop) | .label' <<<"$info")"
+kind="$(jq -r '.[0].backup | max_by(.timestamp.stop) | .type' <<<"$info")"
+stop="$(jq -r '.[0].backup | max_by(.timestamp.stop) | .timestamp.stop' <<<"$info")"
+size="$(jq -r '.[0].backup | max_by(.timestamp.stop) | .info.size' <<<"$info")"
+ok "newest database backup: $label ($kind), finished $(date -u -d "@$stop" '+%F %H:%M UTC'), database $(( size / 1024 / 1024 )) MB, $(jq '.[0].backup | length' <<<"$info") backups in all"
+
+need=$(( size * 2 + 512 * 1024 * 1024 ))
+free="$(df --output=avail -B1 "$parent" | tail -1)"
+if [ "$free" -lt "$need" ]; then
+  bad "not enough room for the test in $parent: $(( free / 1024 / 1024 )) MB free, $(( need / 1024 / 1024 )) MB wanted (twice the database and 512 MB)"
+  verdict
+fi
+
+echo "=== 2. the database: restore into $data"
+install -d -o root -g postgres -m 0750 "$work"
+install -d -o postgres -g postgres -m 0700 "$data" "$sock" "$work/log"
+install -d -o root -g root -m 0700 "$home"
+t0="$(date +%s)"
+moment=()
+[ -n "$target" ] && moment=(--type=time "--target=$target" --target-action=promote)
+if ! runuser -u postgres -- pgbackrest --stanza="$STANZA" --pg1-path="$data" --archive-mode=off --log-level-console=warn \
+     "${moment[@]}" restore; then
+  bad "pgBackRest could not restore the backup"
+  verdict
+fi
+ok "files of the backup fetched and checked against their checksums in $(minutes $(( $(date +%s) - t0 )))"
+
+# The copy must never send its own log to the repository of the real database: a later restore
+# would follow it. pgBackRest wrote archive_mode = off for it, the command line says it again.
+# (No smaller max_connections here: PostgreSQL refuses to replay the log with less than the
+# server the backup came from.)
+# 9>&- : the copy does not inherit the lock of this script, or a kept copy would hold it.
+if ! runuser -u postgres -- "$PGBIN/pg_ctl" -D "$data" -l "$pglog" -w -t "$RESTORE_TEST_TIMEOUT" \
+     -o "-c port=$port -c listen_addresses='' -c unix_socket_directories=$sock -c archive_mode=off -c shared_buffers=32MB -c logging_collector=off -c autovacuum=off" \
+     start > /dev/null 2>&1 9>&-; then
+  bad "PostgreSQL did not start on the restored files; the end of its log: $(tail -5 "$pglog" 2>/dev/null | tr '\n' ' ')"
+  verdict
+fi
+deadline=$(( $(date +%s) + RESTORE_TEST_TIMEOUT ))
+while [ "$(copy_sql postgres 'select pg_is_in_recovery()')" != f ]; do
+  if [ "$(date +%s)" -ge "$deadline" ] || [ ! -f "$data/postmaster.pid" ]; then
+    bad "the restored PostgreSQL did not finish replaying the log; the end of its log: $(tail -5 "$pglog" 2>/dev/null | tr '\n' ' ')"
+    verdict
+  fi
+  sleep 2
+done
+restore_seconds=$(( $(date +%s) - t0 ))
+if [ -n "$target" ]; then
+  ok "PostgreSQL replayed the write-ahead log up to $target and opened; from nothing to an open database in $(minutes "$restore_seconds")"
+else
+  ok "PostgreSQL replayed the write-ahead log to its end and opened; from nothing to an open database in $(minutes "$restore_seconds")"
+fi
+
+if [ "$(copy_sql postgres 'show archive_mode')" != off ]; then
+  stop_copy
+  bad "the copy runs with archive_mode on; it was stopped at once. Look at the repository before the next backup."
+  verdict
+fi
+
+# How fresh: the time of the last transaction the copy replayed. When the log after the backup
+# held no finished transaction there is none; the copy is then as fresh as the backup itself.
+last="$(copy_sql postgres 'select coalesce(extract(epoch from pg_last_xact_replay_timestamp())::bigint, 0)')"
+if [ -z "$last" ] || [ "$last" = 0 ]; then
+  last="$(sed -n 's/.*last completed transaction was at log time \(.*\)$/\1/p' "$pglog" | tail -1)"
+  [ -n "$last" ] && last="$(date -d "$last" +%s 2>/dev/null || true)"
+fi
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+if [ -n "$target" ]; then
+  if [ "$last" -eq 0 ]; then
+    ok "no transaction was replayed after the backup: the copy is the backup itself"
+  elif [ "$last" -le "$target_epoch" ]; then
+    ok "the newest change in it is from $(date -u -d "@$last" '+%F %H:%M:%S UTC'): not later than the moment asked for"
+  else
+    bad "the newest change in the copy is from $(date -u -d "@$last" '+%F %H:%M:%S UTC'), later than the moment asked for"
+  fi
+else
+  [ "$last" -gt "$stop" ] || last="$stop"
+  data_age=$(( started - last ))
+  [ "$data_age" -lt 0 ] && data_age=0
+  if [ "$data_age" -le "$RESTORE_TEST_MAX_DATA_AGE" ]; then
+    ok "the newest change in it is from $(date -u -d "@$last" '+%F %H:%M:%S UTC'), $(minutes "$data_age") before the test began (limit $(minutes "$RESTORE_TEST_MAX_DATA_AGE"))"
+  else
+    bad "the newest change in the restored database is $(minutes "$data_age") older than the start of the test (limit $(minutes "$RESTORE_TEST_MAX_DATA_AGE")): the write-ahead log is not reaching the repository"
+  fi
+fi
+
+echo "=== 3. is it midPoint's data, and is it sound"
+objects="$(copy_sql "$DB_NAME" "select count(*) from $DB_SCHEMA.m_object")"
+users="$(copy_sql "$DB_NAME" "select count(*) from $DB_SCHEMA.m_user")"
+schema="$(copy_sql "$DB_NAME" "select value from $DB_SCHEMA.m_global_metadata where name = 'schemaChangeNumber'")"
+if [ "${objects:-0}" -gt 0 ] 2>/dev/null && [ "${users:-0}" -gt 0 ] 2>/dev/null && [ -n "$schema" ]; then
+  now_objects="$(live_sql "$DB_NAME" "select count(*) from $DB_SCHEMA.m_object")"
+  now_schema="$(live_sql "$DB_NAME" "select value from $DB_SCHEMA.m_global_metadata where name = 'schemaChangeNumber'")"
+  ok "$objects objects, $users of them users, schema change number $schema (the running database: ${now_objects:-not reachable} objects, schema ${now_schema:-?})"
+  if [ -n "$now_schema" ] && [ "$now_schema" != "$schema" ]; then
+    bad "the schema of the restored database ($schema) is not the schema of the running one ($now_schema)"
+  fi
+else
+  bad "the restored database does not look like midPoint's: objects '${objects:-}', users '${users:-}', schema change number '${schema:-}'"
+fi
+
+if check="$(runuser -u postgres -- "$PGBIN/pg_amcheck" -h "$sock" -p "$port" -d "$DB_NAME" --install-missing -j 2 2>&1)"; then
+  ok "PostgreSQL's corruption check (pg_amcheck) of every table and index found nothing"
+else
+  bad "pg_amcheck reports damage in the restored database: $(head -5 <<<"$check" | tr '\n' ' ')"
+fi
+
+echo "=== 4. the keystore: restore from restic"
+keystore="$home$MIDPOINT_HOME/keystore.jceks"
+config="$home$MIDPOINT_HOME/config.xml"
+snapshot="$(/usr/local/sbin/midpoint-restic snapshots --tag midpoint-home --latest 1 --json --no-lock 2>/dev/null | jq -r 'max_by(.time) | "\(.short_id) from \(.time[0:16] | sub("T"; " "))"' 2>/dev/null)"
+if /usr/local/sbin/midpoint-restic restore latest --tag midpoint-home --target "$home" \
+     --include "$MIDPOINT_HOME/keystore.jceks" --include "$MIDPOINT_HOME/config.xml" > /dev/null 2>&1 \
+   && [ -s "$keystore" ] && [ -s "$config" ]; then
+  ok "keystore.jceks and config.xml fetched from the newest snapshot (${snapshot:-?})"
+
+  store_password="$(sed -n 's:.*<keyStorePassword>\([^<]*\)</keyStorePassword>.*:\1:p' "$config" | head -1)"
+  in_keystore="$(KEYSTORE_PASSWORD="${store_password:-changeit}" KEY_PASSWORD="${MIDPOINT_KEY_PASSWORD:-midpoint}" \
+                 "$JAVA" -Xmx64m /usr/local/share/midpoint-backup/KeyNames.java "$keystore" 2>&1)"; java_rc=$?
+  # the objects where midPoint keeps encrypted values by default, and a sample of the users
+  in_database="$(copy_sql "$DB_NAME" "
+    select distinct m[1]
+      from (select fullobject from $DB_SCHEMA.m_object
+             where objecttype::text in ('RESOURCE', 'NODE', 'CONNECTOR', 'CONNECTOR_HOST', 'SYSTEM_CONFIGURATION', 'SECURITY_POLICY')
+            union all
+            (select fullobject from $DB_SCHEMA.m_user limit 5000)) o,
+           regexp_matches(convert_from(o.fullobject, 'UTF8'), 'keyName\"?\s*[:>]\s*\"?([A-Za-z0-9+/=]+)', 'g') m
+     where o.fullobject is not null")"
+  if [ "$java_rc" -ne 0 ]; then
+    if grep -qiE "compiler|jdk.compiler" <<<"$in_keystore"; then
+      skipped "the keys in the keystore could not be listed: this Java cannot run a source file"
+    else
+      bad "the restored keystore cannot be opened with the password in the restored config.xml: $(head -1 <<<"$in_keystore")"
+    fi
+  elif [ -z "$in_database" ]; then
+    ok "the keystore opens ($(wc -l <<<"$in_keystore") key); the restored database names no key in the objects looked at"
+  else
+    missing=0
+    for name in $in_database; do
+      awk '{ print $2 }' <<<"$in_keystore" | grep -qxF -- "$name" || missing=$(( missing + 1 ))
+    done
+    if [ "$missing" -eq 0 ]; then
+      ok "every key the restored database names in its encrypted values ($(wc -w <<<"$in_database")) is in the restored keystore: midPoint could read them"
+    else
+      bad "$missing of the $(wc -w <<<"$in_database") keys the restored database names are NOT in the restored keystore: midPoint could not read those values"
+    fi
+  fi
+
+  if [ -f "$MIDPOINT_HOME/keystore.jceks" ]; then
+    if cmp -s "$keystore" "$MIDPOINT_HOME/keystore.jceks"; then
+      ok "it is the same file as the keystore midPoint runs with now"
+    else
+      bad "the keystore midPoint runs with now is not the one in the newest snapshot: make a backup (midpoint-backup diff)"
+    fi
+  fi
+else
+  bad "keystore.jceks and config.xml could not be fetched from the restic repository"
+fi
+
+if /usr/local/sbin/midpoint-restic check > /dev/null 2>&1; then
+  ok "restic finds its repository consistent"
+else
+  bad "restic check reports a problem with its repository"
+fi
+
+verdict

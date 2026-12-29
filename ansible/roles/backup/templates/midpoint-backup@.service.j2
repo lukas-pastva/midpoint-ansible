@@ -1,0 +1,13 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Backup of midPoint: database (pgBackRest, %i) and midPoint home (restic)
+Wants=network-online.target
+After=network-online.target {{ postgresql_service }}.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/midpoint-backup %i
+# a backup must not slow midPoint down
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+[Unit]
+Description=State of the midPoint backups as metrics for node_exporter
+After={{ postgresql_service }}.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/midpoint-backup-metrics

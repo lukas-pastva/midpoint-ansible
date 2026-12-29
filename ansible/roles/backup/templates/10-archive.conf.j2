@@ -1,0 +1,6 @@
+# {{ ansible_managed }}
+# Every finished segment of the write-ahead log goes to the backup repository. With the
+# backups it lets the database be restored to any moment, not only to the last backup.
+archive_mode = on
+archive_command = 'pgbackrest --stanza={{ backup_stanza }} archive-push %p'
+archive_timeout = {{ backup_archive_timeout }}

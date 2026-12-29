@@ -1,0 +1,28 @@
+# {{ ansible_managed }}
+# Read by the scripts midpoint-backup, midpoint-backup-metrics, midpoint-restore-test and
+# midpoint-restic. No secrets in here.
+STANZA={{ backup_stanza | quote }}
+PGDATA={{ postgresql_data | quote }}
+PGBIN={{ postgresql_bin | quote }}
+PGPORT=5432
+DB_NAME={{ midpoint_db_name | quote }}
+DB_SCHEMA={{ midpoint_db_user | quote }}
+MIDPOINT_HOME={{ midpoint_home | quote }}
+JAVA={{ (midpoint_java_home ~ '/bin/java') | quote }}
+RETENTION_DAYS={{ backup_retention_days | int }}
+HOME_EXCLUDE={{ backup_home_exclude | join(' ') | quote }}
+TEXTFILE_DIR={{ monitoring_textfile_dir | quote }}
+RESTORE_TEST_DIR={{ backup_restore_test_dir | quote }}
+RESTORE_TEST_PORT={{ backup_restore_test_port | int }}
+RESTORE_TEST_MAX_DATA_AGE={{ backup_restore_test_max_data_age | int }}
+RESTORE_TEST_TIMEOUT={{ backup_restore_test_timeout | int }}
+# restic
+{% if backup_repository == 's3' %}
+RESTIC_REPOSITORY={{ ('s3:https://' ~ backup_s3_endpoint ~ '/' ~ backup_s3_bucket ~ '/restic') | quote }}
+RESTIC_S3_BUCKET_LOOKUP={{ {'path': 'path', 'host': 'dns'}[backup_s3_uri_style] }}
+AWS_DEFAULT_REGION={{ backup_s3_region | quote }}
+{% else %}
+RESTIC_REPOSITORY={{ (backup_directory ~ '/restic') | quote }}
+{% endif %}
+RESTIC_PASSWORD_FILE=/etc/midpoint-backup/restic-password
+RESTIC_CACHE_DIR=/var/cache/midpoint-backup/restic

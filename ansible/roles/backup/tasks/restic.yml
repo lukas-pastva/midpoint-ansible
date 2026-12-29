@@ -1,0 +1,36 @@
+---
+# restic is one binary. The release publishes it compressed, with the checksums of all its
+# files in SHA256SUMS; the download is checked against that.
+- name: Directory for the downloaded release of restic
+  ansible.builtin.file:
+    path: "{{ backup_download_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download and check restic {{ backup_restic_version }}
+  ansible.builtin.get_url:
+    url: "https://github.com/restic/restic/releases/download/v{{ backup_restic_version }}/restic_{{ backup_restic_version }}_linux_{{ backup_restic_arch }}.bz2"
+    dest: "{{ backup_download_dir }}/restic_{{ backup_restic_version }}_linux_{{ backup_restic_arch }}.bz2"
+    checksum: "sha256:https://github.com/restic/restic/releases/download/v{{ backup_restic_version }}/SHA256SUMS"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Which restic is installed
+  ansible.builtin.command: /usr/local/bin/restic version
+  register: backup_restic_installed
+  changed_when: false
+  failed_when: false
+
+- name: Install restic {{ backup_restic_version }}
+  ansible.builtin.shell: |
+    set -o pipefail
+    bunzip2 -c {{ backup_download_dir }}/restic_{{ backup_restic_version }}_linux_{{ backup_restic_arch }}.bz2 > /usr/local/bin/restic.new
+    chmod 0755 /usr/local/bin/restic.new
+    mv /usr/local/bin/restic.new /usr/local/bin/restic
+  args:
+    executable: /bin/bash
+  when: ("restic " ~ backup_restic_version ~ " ") not in (backup_restic_installed.stdout | default(''))
+  changed_when: true

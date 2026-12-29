@@ -1,0 +1,12 @@
+#!/bin/bash
+# restic with the repository, the keys and the password of this server's backups, for the
+# backup scripts and for a person:
+#
+#   midpoint-restic snapshots
+#   midpoint-restic restore latest --target /var/tmp/home --include /opt/midpoint/var/keystore.jceks
+set -a
+. /etc/midpoint-backup/backup.conf
+# the keys of the bucket; there are none when the repository is a directory
+[ -f /etc/midpoint-backup/restic-keys.env ] && . /etc/midpoint-backup/restic-keys.env
+set +a
+exec /usr/local/bin/restic -o "s3.bucket-lookup=${RESTIC_S3_BUCKET_LOOKUP:-auto}" "$@"

@@ -1,0 +1,90 @@
+#!/bin/bash
+# The state of the backups as metrics for node_exporter's textfile collector. What it says
+# about the backups is read from the repositories themselves, not from "the script ran":
+# a backup that cannot be listed does not count. Runs after every backup and every five minutes.
+set -u -o pipefail
+. /etc/midpoint-backup/backup.conf
+[ -d "$TEXTFILE_DIR" ] || exit 0
+cd /
+
+out="$TEXTFILE_DIR/midpoint_backup.prom"
+tmp="$(mktemp "$out.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+
+# --- the database, from pgBackRest --------------------------------------------------------
+db_up=0 db_count="" db_last="" db_full="" db_size=""
+if info="$(runuser -u postgres -- pgbackrest --stanza="$STANZA" --output=json --log-level-console=off info 2>/dev/null)"; then
+  code="$(jq -r '.[0].status.code // 99' <<<"$info" 2>/dev/null || echo 99)"
+  # 0 is fine, 2 is "no backup yet": both mean the repository answered
+  if [ "$code" = 0 ] || [ "$code" = 2 ]; then
+    db_up=1
+    db_count="$(jq '.[0].backup | length' <<<"$info")"
+    db_last="$(jq '[.[0].backup[].timestamp.stop] | max // empty' <<<"$info")"
+    db_full="$(jq '[.[0].backup[] | select(.type == "full") | .timestamp.stop] | max // empty' <<<"$info")"
+    db_size="$(jq '.[0].backup | max_by(.timestamp.stop) | .info.size // empty' <<<"$info")"
+  fi
+fi
+
+# --- the midPoint home, from restic ---------------------------------------------------------
+home_up=0 home_count="" home_last=""
+if snaps="$(/usr/local/sbin/midpoint-restic snapshots --tag midpoint-home --json --no-lock 2>/dev/null)"; then
+  home_up=1
+  home_count="$(jq 'length' <<<"$snaps")"
+  newest="$(jq -r 'max_by(.time) | .time // empty' <<<"$snaps")"
+  [ -n "$newest" ] && home_last="$(date -d "$newest" +%s 2>/dev/null || true)"
+fi
+
+# --- the write-ahead log, from PostgreSQL ---------------------------------------------------
+wal_archived="" wal_failed="" wal_pending=""
+if row="$(runuser -u postgres -- psql -p "$PGPORT" -d postgres -qAtX -F ' ' -c "
+     select coalesce(extract(epoch from last_archived_time)::bigint, 0),
+            coalesce(extract(epoch from last_failed_time)::bigint, 0)
+       from pg_stat_archiver" 2>/dev/null)"; then
+  read -r wal_archived wal_failed <<<"$row"
+  wal_pending="$(find "$PGDATA/pg_wal/archive_status" -maxdepth 1 -name '*.ready' 2>/dev/null | wc -l)"
+fi
+
+metric() {  # name, type, help, then lines "labels value"
+  local name="$1" kind="$2" help="$3"; shift 3
+  local printed=no line
+  for line in "$@"; do
+    [ -n "${line##* }" ] || continue
+    if [ "$printed" = no ]; then
+      echo "# HELP $name $help"
+      echo "# TYPE $name $kind"
+      printed=yes
+    fi
+    echo "$name${line% *} ${line##* }"
+  done
+}
+
+{
+  metric midpoint_backup_repository_up gauge \
+    "Whether the backup repository could be read just now (1) or not (0)." \
+    "{part=\"database\"} $db_up" "{part=\"home\"} $home_up"
+  metric midpoint_backup_count gauge \
+    "Backups the repository holds." \
+    "{part=\"database\"} $db_count" "{part=\"home\"} $home_count"
+  metric midpoint_backup_last_success_timestamp_seconds gauge \
+    "When the newest backup in the repository was finished." \
+    "{part=\"database\"} $db_last" "{part=\"home\"} $home_last"
+  metric midpoint_backup_last_full_timestamp_seconds gauge \
+    "When the newest full backup of the database was finished." \
+    " $db_full"
+  metric midpoint_backup_database_size_bytes gauge \
+    "Size of the database in its newest backup." \
+    " $db_size"
+  metric midpoint_backup_wal_archived_timestamp_seconds gauge \
+    "When PostgreSQL last sent a segment of the write-ahead log to the repository (0: never)." \
+    " $wal_archived"
+  metric midpoint_backup_wal_failed_timestamp_seconds gauge \
+    "When sending a segment of the write-ahead log last failed (0: never)." \
+    " $wal_failed"
+  metric midpoint_backup_wal_pending_files gauge \
+    "Segments of the write-ahead log that wait to be sent." \
+    " $wal_pending"
+} > "$tmp"
+
+chmod 0644 "$tmp"
+mv "$tmp" "$out"
+trap - EXIT

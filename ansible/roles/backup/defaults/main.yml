@@ -1,0 +1,53 @@
+---
+# Where the backups go and whether there are any is in group_vars/all.yml (backup_enabled and
+# backup_s3_*). The rest is here.
+
+# the name pgBackRest knows this database cluster by
+backup_stanza: midpoint
+# how far back the database can be restored, in days. Full backups (and the write-ahead log
+# after them) are kept as long as they are needed for that; restic snapshots as long.
+backup_retention_days: 14
+# when (systemd calendar format, the server's time zone). A differential backup holds what
+# changed since the last full one, so a restore needs two backups at most, plus the log.
+backup_full_calendar: "Sun *-*-* 01:15:00"
+backup_diff_calendar: "Mon..Sat *-*-* 01:15:00"
+# PostgreSQL closes and ships a segment of the write-ahead log at least this often (seconds).
+# It is the most that is lost when the server dies: the recovery point.
+backup_archive_timeout: 300
+# When the bucket cannot be reached, unsent log piles up next to the database. Past this size
+# pgBackRest drops it instead of letting it fill the disk and stop PostgreSQL: the database
+# stays up, restoring to a moment inside the gap is lost, and the next backup starts a new
+# unbroken stretch. An alert says so long before.
+backup_archive_queue_max: 1GiB
+# Switching the shipping of the log on needs one restart of PostgreSQL (midPoint stays up and
+# reconnects by itself). Set to false to choose the moment yourself: the role then stops and says so.
+backup_postgresql_restart: true
+backup_compress_type: zst
+backup_process_max: 2
+
+# of the midPoint home, everything but this is backed up
+backup_home_exclude:
+  - log
+  - tmp
+  - work
+  - trace
+  - export
+backup_restic_version: "0.20.0"
+backup_restic_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}"
+backup_download_dir: /opt/backup-dist
+
+# The restore test: the newest backup is restored into this directory, started as a second
+# PostgreSQL that nothing can reach but the test, checked and removed. It has to be on another
+# file system than the database and the midPoint home, so that a test cannot fill them.
+backup_restore_test_dir: /var/lib/midpoint-restore-test
+backup_restore_test_port: 5433
+# when (empty: no timer, run it yourself or from AWX)
+backup_restore_test_calendar: "Mon *-*-* 03:30:00"
+# the test fails when the restored database ends more than this many seconds before the test
+# began: the log is not arriving in the bucket as often as backup_archive_timeout promises
+backup_restore_test_max_data_age: 1800
+# seconds the restored copy may take to replay the log before the test gives up
+backup_restore_test_timeout: 3600
+
+# seconds the very first backup may take before Ansible gives up waiting
+backup_first_timeout: 14400

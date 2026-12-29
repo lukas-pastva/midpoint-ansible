@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description={{ item.type | capitalize }} backup of midPoint
+
+[Timer]
+OnCalendar={{ item.calendar }}
+Unit=midpoint-backup@{{ item.type }}.service
+# a backup missed while the server was off is made after the start
+Persistent=true
+
+[Install]
+WantedBy=timers.target

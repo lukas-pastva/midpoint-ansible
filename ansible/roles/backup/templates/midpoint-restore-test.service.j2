@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Restore test of the midPoint backups
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/midpoint-restore-test
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=State of the midPoint backups as metrics, every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

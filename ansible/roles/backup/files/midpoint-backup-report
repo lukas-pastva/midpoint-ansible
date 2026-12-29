@@ -1,0 +1,81 @@
+#!/bin/bash
+# What backups there are, how old they are, whether the write-ahead log keeps arriving and
+# when the restore test last ran. Reads only.
+set -u -o pipefail
+. /etc/midpoint-backup/backup.conf
+cd /
+
+now="$(date +%s)"
+ago() {
+  local s=$(( now - $1 ))
+  if   [ "$s" -ge 172800 ]; then echo "$(( s / 86400 )) days ago"
+  elif [ "$s" -ge 7200 ];   then echo "$(( s / 3600 )) h ago"
+  elif [ "$s" -ge 120 ];    then echo "$(( s / 60 )) min ago"
+  else                           echo "$s s ago"
+  fi
+}
+when() { date -u -d "@$1" '+%F %H:%M UTC'; }
+size() { numfmt --to=iec --suffix=B "$1"; }
+
+echo "--- database (pgBackRest, stanza $STANZA)"
+if info="$(runuser -u postgres -- pgbackrest --stanza="$STANZA" --output=json --log-level-console=off info 2>&1)" \
+   && jq -e '.[0]' <<<"$info" > /dev/null 2>&1; then
+  echo "repository: $(jq -r '.[0].status.message' <<<"$info"), $(jq '.[0].backup | length' <<<"$info") backups, kept $RETENTION_DAYS days"
+  jq -r '.[0].backup[] | "\(.timestamp.stop) \(.type) \(.label) \(.info.size) \(.info.repository.delta)"' <<<"$info" \
+    | sort -n | tail -8 \
+    | while read -r stop kind label size delta; do
+        printf '  %-4s %-36s %s  database %s, %s added to the repository  (%s)\n' \
+          "$kind" "$label" "$(when "$stop")" "$(size "$size")" "$(size "$delta")" "$(ago "$stop")"
+      done
+  echo "write-ahead log in the repository: $(jq -r '.[0].archive[-1] | "\(.min // "none") to \(.max // "none")"' <<<"$info")"
+else
+  echo "the repository cannot be read: $(tail -1 <<<"$info")"
+fi
+
+echo "--- write-ahead log (PostgreSQL)"
+if row="$(runuser -u postgres -- psql -p "$PGPORT" -d postgres -qAtX -F ' ' -c "
+     select coalesce(extract(epoch from last_archived_time)::bigint, 0),
+            coalesce(extract(epoch from last_failed_time)::bigint, 0),
+            archived_count, failed_count, current_setting('archive_mode'), current_setting('archive_timeout')
+       from pg_stat_archiver" 2>/dev/null)"; then
+  read -r archived failed n_archived n_failed mode timeout <<<"$row"
+  pending="$(find "$PGDATA/pg_wal/archive_status" -maxdepth 1 -name '*.ready' | wc -l)"
+  echo "archive_mode $mode, a segment at least every $timeout; sent $n_archived, failed $n_failed, waiting $pending"
+  [ "$archived" -gt 0 ] && echo "last sent $(when "$archived") ($(ago "$archived"))"
+  [ "$failed" -gt 0 ] && echo "last failure $(when "$failed") ($(ago "$failed"))"
+else
+  echo "PostgreSQL does not answer"
+fi
+
+echo "--- midPoint home (restic)"
+if snaps="$(/usr/local/sbin/midpoint-restic snapshots --tag midpoint-home --json --no-lock 2>&1)" \
+   && jq -e 'type == "array"' <<<"$snaps" > /dev/null 2>&1; then
+  echo "$(jq 'length' <<<"$snaps") snapshots, kept $RETENTION_DAYS days"
+  jq -r 'sort_by(.time) | .[-5:][] | "\(.short_id) \(.time)"' <<<"$snaps" \
+    | while read -r id time; do
+        t="$(date -d "$time" +%s)"
+        echo "  $id  $(when "$t")  ($(ago "$t"))"
+      done
+else
+  why="$(jq -r '.message // empty' <<<"$snaps" 2>/dev/null | head -1)"
+  echo "the repository cannot be read: ${why:-$(tail -1 <<<"$snaps")}"
+fi
+
+echo "--- restore test"
+file="$TEXTFILE_DIR/midpoint_restore_test.prom"
+if [ -f "$file" ]; then
+  get() { awk -v m="$1" '$1 == m { print $2 }' "$file"; }
+  t="$(get midpoint_backup_restore_test_timestamp_seconds)"
+  if [ "$(get midpoint_backup_restore_test_success)" = 1 ]; then result=passed; else result=FAILED; fi
+  echo "last run $(when "$t") ($(ago "$t")): $result"
+  back="$(get midpoint_backup_restore_test_restore_seconds)"
+  age="$(get midpoint_backup_restore_test_data_age_seconds)"
+  [ -n "$back" ] && echo "the database was back in $back s; a restore then would have lost the last ${age:-?} s"
+else
+  echo "never run on this server: midpoint-restore-test, or the playbook backup-restore-test.yml"
+fi
+
+echo "--- next runs"
+systemctl list-timers --all --no-pager 'midpoint-backup-*' 'midpoint-restore-test*' \
+  | awk 'NR == 1 || /midpoint-/ { print "  " $0 }' | cut -c1-150
+exit 0

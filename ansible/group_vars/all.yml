@@ -42,6 +42,9 @@ monitoring_remote_write_username: ""   # HTTP Basic; the password comes from the
 monitoring_instance: "{{ inventory_hostname }}"
 monitoring_labels: {}
 monitoring_scrape_interval: 1m
+# node_exporter also publishes metrics that scripts on the server write into this directory
+# (the backup scripts do)
+monitoring_textfile_dir: /var/lib/node_exporter/textfile
 midpoint_exporter_username: exporter
 midpoint_exporter_version: "0.2.1"
 node_exporter_version: "1.13.1"
@@ -68,6 +71,20 @@ monitoring_releases:
     url: "https://github.com/prometheus/prometheus/releases/download/v{{ prometheus_version }}"
     binaries: [prometheus, promtool]
     service: prometheus-agent
+
+# Backups, off by default: the database with pgBackRest (backups and the write-ahead log, so it
+# can be restored to any moment), the midPoint home with restic (the keystore above all), both
+# encrypted before they leave the server. They go to an S3 bucket, or to a directory that is
+# somewhere else than this server (a mounted share). The passphrases, and the keys of the
+# bucket, come from the environment, once. Schedules, retention and the restore test are in
+# roles/backup/defaults/main.yml. See "Backups" in the README.
+backup_enabled: false
+backup_repository: s3       # s3 or directory
+backup_s3_endpoint: ""      # host name only, for example fsn1.your-objectstorage.com or s3.eu-central-1.amazonaws.com
+backup_s3_bucket: ""        # has to exist; the backups use the folders pgbackrest/ and restic/ in it
+backup_s3_region: ""        # what the provider calls it, for example fsn1 or eu-central-1
+backup_s3_uri_style: path   # path: https://endpoint/bucket, host: https://bucket.endpoint
+backup_directory: ""        # for backup_repository: directory - has to exist, for example /mnt/backup
 
 # Storage: one volume group on the extra disk, a file system each for what grows.
 # The sizes are small on purpose (it is a test server) and leave room in the group to grow them.

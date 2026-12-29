@@ -46,6 +46,16 @@
     label: "{{ release.archive }}"
 
 # --- the server ---------------------------------------------------------------------------------
+# Scripts on the server (the backup scripts, for one) write metrics of their own into files
+# here; node_exporter publishes them with its own.
+- name: Directory for metrics written by scripts
+  ansible.builtin.file:
+    path: "{{ monitoring_textfile_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Unit of node_exporter
   ansible.builtin.template:
     src: node_exporter.service.j2

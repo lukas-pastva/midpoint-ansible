@@ -11,6 +11,8 @@ runbook expects to find one, with the things that grow (logs, database) on file 
 own, so that procedures such as "disk space is running out" can be rehearsed on it and later
 automated against it.
 
+Every section below says the essential; the lines marked ▸ open the rest.
+
 ## What you get
 
 | | |
@@ -35,7 +37,8 @@ automated against it.
 /dev/mapper/vg0-pgsql      /var/lib/pgsql       PostgreSQL
 ```
 
-## Layout of the repository
+<details>
+<summary><b>Layout of the repository</b></summary>
 
 ```text
 ansible/
@@ -55,6 +58,8 @@ ansible/
   group_vars/all.yml  every setting and its default
   inventory.example.yml
 ```
+
+</details>
 
 ## The server
 
@@ -111,6 +116,9 @@ midpoint_proxy_enabled: true
 
 In the firewall, open port 8443 to the one address that may connect and to nobody else.
 
+<details>
+<summary><b>The certificate, and the other side in Kubernetes</b></summary>
+
 The certificate is signed by itself on purpose. The caller is given that very certificate
 (`/etc/nginx/tls/midpoint.crt`, it is not a secret) and checks the server against it and against
 the name in it, which is the name of the host in the inventory. That is stricter than trusting
@@ -137,6 +145,8 @@ Two things cost time here and are worth knowing:
   for example), that request fails and the Ingress answers 500. Point `auth-url` at the
   authentication service inside the cluster over HTTP instead.
 
+</details>
+
 ## Monitoring
 
 Everything on this server runs directly under systemd, without containers, and so does its
@@ -152,6 +162,9 @@ Nothing has to reach in: the server opens connections to the receiver, which is 
 remote write endpoint (Prometheus with the remote write receiver switched on, Mimir,
 VictoriaMetrics, Thanos). The binaries come from the releases of their projects and are checked
 against the checksums published with them.
+
+<details>
+<summary><b>Switching it on, what arrives, and the user the exporter gets</b></summary>
 
 ```yaml
 # ansible/inventory.yml, under the server
@@ -181,6 +194,8 @@ of `administrator`. That works on a fresh installation. Once that password has b
 playbook cannot create the user any more; if it then finds that the exporter cannot log in, it
 stops and says what to do by hand.
 
+</details>
+
 ### Logs
 
 With an address to send them to, the same role installs a fourth service,
@@ -191,6 +206,9 @@ pushes them to [Loki](https://grafana.com/oss/loki/). Again nothing has to reach
 # ansible/inventory.yml, next to the monitoring_* lines above
 monitoring_logs_url: https://logs.example.com/loki/api/v1/push
 ```
+
+<details>
+<summary><b>What is read, how a record is labelled, and what is worth knowing</b></summary>
 
 | Source | What is read | What a record is |
 |---|---|---|
@@ -227,6 +245,8 @@ Worth knowing:
 - **What the disk playbooks delete stays readable in Loki** for as long as Loki keeps it, which
   makes the decision to free space taken by old logs an easier one.
 
+</details>
+
 ## Backups
 
 Off by default. Switched on, the server backs itself up to somewhere that is not the server: an
@@ -237,6 +257,9 @@ S3 bucket, or a directory that is a share mounted from elsewhere.
 | The database | [pgBackRest](https://pgbackrest.org/): a full backup on Sunday, a differential one on the other nights | nightly |
 | The write-ahead log of the database | pgBackRest, called by PostgreSQL for every finished segment | at least every 5 minutes |
 | The midPoint home (keystore, `config.xml`, the database password, schema extensions, connectors; not the logs) | [restic](https://restic.net/), right after the database | nightly |
+
+<details>
+<summary><b>Why it is built this way</b></summary>
 
 - **Any moment, not only last night.** With the log, the database can be restored to any point
   of the last 14 days (`backup_retention_days`). What is lost when the server dies is what has
@@ -249,6 +272,11 @@ S3 bucket, or a directory that is a share mounted from elsewhere.
   somewhere that is not this server, and do not change them once the first backup exists.
 - **Read from the repository, not from "the script ran".** The metrics and the report list what
   is in the repositories. A backup that cannot be listed does not count.
+
+</details>
+
+<details>
+<summary><b>Switching it on</b></summary>
 
 Switch it on in the inventory, under the server:
 
@@ -278,10 +306,15 @@ because `archive_mode` cannot be changed any other way; midPoint is not restarte
 by itself (it logged warnings from its connection pool and nothing else). To choose the moment
 yourself, run it with `-e backup_postgresql_restart=false`: it then stops and says so.
 
+</details>
+
 ### The restore test
 
 A backup nobody has restored is a hope. Every Monday (`backup_restore_test_calendar`) the server
-proves its own backups by restoring them:
+proves its own backups by restoring them.
+
+<details>
+<summary><b>What the test does, what it reports, and a copy of the database at a chosen moment</b></summary>
 
 1. The newest database backup and the log after it are fetched into a directory aside, on
    another file system than the database, and a second PostgreSQL is started on them. It has no
@@ -311,7 +344,16 @@ midpoint-restore-test --time "2026-12-29 14:00" --keep   # the copy stays up, re
 midpoint-restore-test --clean                            # stop it and remove it
 ```
 
+</details>
+
 ### Playbooks and scripts
+
+Four timers do the regular work: `midpoint-backup-full`, `midpoint-backup-diff`,
+`midpoint-restore-test` and `midpoint-backup-metrics`. The three `backup-*.yml` playbooks
+need no secret, so they run from Ascender as they are.
+
+<details>
+<summary><b>The playbooks and the scripts behind them</b></summary>
 
 | Playbook | Script on the server | |
 |---|---|---|
@@ -321,21 +363,26 @@ midpoint-restore-test --clean                            # stop it and remove it
 | `restore.yml` | `midpoint-restore --plan \| --onto NAME` | the database and the midPoint home back from the backups, on a server that only reads them (see *Restoring onto another server*) |
 | | `midpoint-restic ...` | restic with this server's repository and keys, for a person |
 
-Four timers do the regular work: `midpoint-backup-full`, `midpoint-backup-diff`,
-`midpoint-restore-test` and `midpoint-backup-metrics`. None of the first three playbooks needs a
-secret, so they run from Ascender as they are.
+</details>
 
 ### Watching them
 
 With the monitoring role on the same server, the state of the backups travels with the other
-metrics (the scripts write it into the textfile directory of node_exporter):
+metrics. [midpoint-grafana-dashboards](https://github.com/lukas-pastva/midpoint-grafana-dashboards)
+has seven alerts on them and a *Backups* row on the *Server* dashboard.
+
+<details>
+<summary><b>The metrics, the seven alerts, and a bucket that cannot be reached</b></summary>
+
+The scripts write the state into the textfile directory of node_exporter:
 `midpoint_backup_last_success_timestamp_seconds{part="database"|"home"}`,
 `midpoint_backup_count`, `midpoint_backup_repository_up`, `midpoint_backup_wal_pending_files`,
 `midpoint_backup_wal_archived_timestamp_seconds`, `midpoint_backup_restore_test_success` and a
-few more. [midpoint-grafana-dashboards](https://github.com/lukas-pastva/midpoint-grafana-dashboards)
-has seven alerts on them (a backup older than 26 hours, no backup at all, a repository that
-cannot be read, a log that is not shipped, a restore test that failed or has not passed for 8
-days, a state that is no longer reported) and a *Backups* row on the *Server* dashboard.
+few more.
+
+The seven alerts: a backup older than 26 hours, no backup at all, a repository that cannot be
+read, a log that is not shipped, a restore test that failed, one that has not passed for 8
+days, a state that is no longer reported.
 
 **When the bucket cannot be reached**, PostgreSQL keeps the unsent log next to the database and
 tries again; an alert fires after half an hour. Past 1 GB (`backup_archive_queue_max`) pgBackRest
@@ -343,11 +390,16 @@ drops the unsent log instead of letting it fill the file system and stop the dat
 stays up, restoring to a moment inside the gap is lost, and the next backup starts a new
 unbroken stretch.
 
+</details>
+
 ### Restoring onto another server
 
 `restore.yml` puts the database and the midPoint home back from the backups and starts midPoint
 on them. It is for a server that `site.yml` has just installed: the one that stands in for a
 lost server, or a copy next to the original, to rehearse the restore or an upgrade on real data.
+
+<details>
+<summary><b>How the copy is kept from harming the original, the commands, and what the playbook does</b></summary>
 
 The server it restores onto **only reads the repository**:
 
@@ -404,11 +456,25 @@ and `site.yml`. Switching `backup_read_only` off against the old repository woul
 because the restored database is a physical copy and the repository takes it for the same
 server. That is the very danger while the original lives. Neither was rehearsed here.
 
+</details>
+
 ## Upgrading midPoint
 
 `upgrade.yml` takes one server from one maintenance release to a newer one (4.11.2 to 4.11.3),
 with ninja and in the order of the
-[upgrade guide](https://docs.evolveum.com/midpoint/reference/upgrade/upgrade-guide/):
+[upgrade guide](https://docs.evolveum.com/midpoint/reference/upgrade/upgrade-guide/).
+
+```sh
+ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_only_check=true    # steps 1 and 2
+ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_host=midpoint-copy
+```
+
+Rehearse it on a copy first: that is what `restore.yml` is for. Afterwards set
+`midpoint_version` for the server to the new release, so that `site.yml` describes what is
+installed (`site.yml` itself never upgrades: it unpacks the distribution only where there is none).
+
+<details>
+<summary><b>The five steps</b></summary>
 
 1. The ninja of the **installed** release checks what is there, while midPoint runs: every node
    on one version, the schema of the database the one that release expects
@@ -425,16 +491,10 @@ with ninja and in the order of the
    midPoint is started and has to answer, and `pre-upgrade-check` of the new ninja has to pass:
    the node now reports the new version, and the schema is the one the new release expects.
 
-```sh
-ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_only_check=true    # steps 1 and 2
-ansible-playbook upgrade.yml -l midpoint-copy -e upgrade_to=4.11.3 -e upgrade_host=midpoint-copy
-```
+</details>
 
-Rehearse it on a copy first: that is what `restore.yml` is for. Afterwards set
-`midpoint_version` for the server to the new release, so that `site.yml` describes what is
-installed (`site.yml` itself never upgrades: it unpacks the distribution only where there is none).
-
-Worth knowing, all of it found by doing it:
+<details>
+<summary><b>Worth knowing, all of it found by doing it</b></summary>
 
 - **`pre-upgrade-check` belongs to the installed release.** The one of 4.11.3 refuses a
   repository whose node reports 4.11.2 ("versions [4.11.2] that doesn't match supported version
@@ -456,6 +516,8 @@ Worth knowing, all of it found by doing it:
 - **Another feature release** (4.11 to 4.12) is refused unless the run says
   `upgrade_feature_release=true`. The guide asks for more there: be on the last maintenance
   release first, read what was removed, act on the report of `verify`.
+
+</details>
 
 ## When a disk fills up
 
@@ -485,7 +547,13 @@ midPoint keeps running through all of it and is never restarted. Both clean-ups 
 (both services, midPoint's health, tasks that are suspended or ended with an error) and with a
 few lines to paste into the ticket: what was removed and the file system before and after.
 
-What the playbooks refuse to do is the point of them:
+After audit records are deleted the file system does not have to get emptier. PostgreSQL keeps
+the freed space inside the table files and fills it with new records, so the tables stop growing
+for as long as it took to produce what was deleted. That ends the incident; getting the space
+back to the file system is a job for a maintenance window.
+
+<details>
+<summary><b>What the playbooks refuse to do, which is the point of them</b></summary>
 
 - **The live log is never deleted,** only emptied in place: midPoint has it open, and a deleted
   file keeps its space until the process restarts. It is emptied only after its end has been
@@ -502,10 +570,10 @@ What the playbooks refuse to do is the point of them:
 - **With an export asked for, nothing is deleted unless the export file is there.**
 - **No `VACUUM FULL`:** it needs as much free space as the table and blocks midPoint.
 
-After audit records are deleted the file system does not have to get emptier. PostgreSQL keeps
-the freed space inside the table files and fills it with new records, so the tables stop growing
-for as long as it took to produce what was deleted. That ends the incident; getting the space
-back to the file system is a job for a maintenance window.
+</details>
+
+<details>
+<summary><b>The settings changed most often</b></summary>
 
 The settings are in `ansible/roles/disk_space/defaults/main.yml`; the ones changed most often:
 
@@ -520,9 +588,15 @@ The settings are in `ansible/roles/disk_space/defaults/main.yml`; the ones chang
 | `disk_space_audit_export_dir` | not set | export the events there first; another file system than the database, writable for `midpoint` |
 | `disk_space_target_percent` | `70` | under this a file system counts as fine again |
 
+</details>
+
 ### From Ascender
 
-The same three playbooks run as jobs, with nothing changed in the repository:
+The same three playbooks run as jobs, with nothing changed in the repository.
+The stock execution environment is enough: the playbooks use `ansible.builtin` only.
+
+<details>
+<summary><b>What to set up in Ascender</b></summary>
 
 - **Project:** this repository. The playbooks show up as `ansible/disk-report.yml` and so on;
   the role and `group_vars` are found because they sit next to them. `ansible/ansible.cfg` is
@@ -543,11 +617,14 @@ The same three playbooks run as jobs, with nothing changed in the repository:
   a user whose only right is *Execute* on the two workflows; such a user cannot approve. The
   alert then prepares the plan and a person decides.
 
-The stock execution environment is enough: the playbooks use `ansible.builtin` only.
+</details>
 
 ## Passwords
 
 Nothing secret is in this repository, and the playbook keeps secrets on the server.
+
+<details>
+<summary><b>Where each secret lives</b></summary>
 
 - **Database password**: generated on the server on the first run, in
   `/opt/midpoint/var/db-password` (readable by `midpoint` only). PostgreSQL gets it through a
@@ -571,7 +648,14 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
 - **Keystore password**: the distribution's default. Change it before you store anything that
   matters in this midPoint.
 
+</details>
+
 ## Choices worth knowing
+
+Where the playbooks do something another way than one might expect, and why.
+
+<details>
+<summary><b>The six choices</b></summary>
 
 - **The systemd unit comes from midPoint itself.** `bin/midpoint.sh generate` knows which Java
   options this version needs. A unit kept in this repository would be a copy that ages. What is
@@ -590,6 +674,8 @@ Nothing secret is in this repository, and the playbook keeps secrets on the serv
 - **The home directory is closed to other users** (mode 0750) after the unpacking, not before:
   the archive carries a `var` directory of its own and would reset the mode.
 
+</details>
+
 ## Not covered
 
 Creating the server and the firewall in front of it (see *The server*), a firewall on the
@@ -601,6 +687,13 @@ object lock on the bucket), an upgrade of midPoint to another feature release or
 nodes, upgrades of PostgreSQL, more than one midPoint node, tuning of PostgreSQL.
 
 ## Tested
+
+Everything here was run for real in the last days of December 2026, on one server and on a
+second one beside it. Each part says what was done and what was measured, and ends with what
+was not tested.
+
+<details>
+<summary><b>Installation, the server, monitoring and logs</b></summary>
 
 One run from nothing, on 28 December 2026: Hetzner Cloud `cx23` (2 vCPU, 4 GB) in Helsinki with
 a second disk of 10 GB and the provider's firewall in front, Rocky Linux 10.3, ansible-core 2.21,
@@ -627,6 +720,24 @@ PostgreSQL 16.16, OpenJDK 25.0.5, midPoint 4.11.2 with a 1536 MB heap.
 | The public door | with the login only the push path answers (every other path of Loki: 404); a wrong password: 401 |
 | The collector | runs as `alloy` with the one capability and nothing else; about 215 MB of memory |
 | Disk alert, for real | the 3 GB file system of the midPoint home filled to 87 %: `MidpointHostDiskUsageHigh` fired after its 10 minutes and was delivered by e-mail; filled to 93 %: `MidpointHostDiskAlmostFull` fired after its 5 minutes; files removed: both resolved. midPoint stayed up, no error in its log |
+
+Not tested there: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
+the default 2 GB heap on a larger server, a server of another provider or of your own (the
+name of the empty disk differs from one to the next), a login and work in midPoint
+through the ingress (only the login page was loaded that way), the monitoring role on arm64, and
+its path for a midPoint whose administrator password has already been changed (it then stops and
+says what to do by hand). Of the logs: a stack trace of midPoint on this server (its log had
+none that day), the rotation of midPoint's log at midnight and the disk playbook emptying it
+while the collector reads it, a receiver that stays away for longer than the hour, and the
+history of PostgreSQL's log before the first run (part of it was refused, because two files
+were then read into one stream). The image used has SELinux in
+permissive mode, so neither the labelling step nor the SELinux switch for nginx has been proven
+under enforcing.
+
+</details>
+
+<details>
+<summary><b>The three disk playbooks: by hand, from Ascender, started by the alert</b></summary>
 
 The three disk playbooks, on the same server and the same day, with midPoint running:
 
@@ -655,6 +766,11 @@ hundreds of millions of rows is not known), partitioned audit tables (there drop
 is the way), and a database on a host of its own. In Ascender: the workflow for audit beyond its
 plan, the time-out of an approval, a login other than `root`, and approving by hand in the web
 interface (a job was started there; the approvals were given through the API).
+
+</details>
+
+<details>
+<summary><b>The backups</b></summary>
 
 The backups, on the same server on 29 December 2026, with midPoint running: pgBackRest 2.60.2,
 restic 0.20.0, a database of 164 MB. First with the repository in a directory on the server (a
@@ -686,6 +802,11 @@ database of a real size (the timings above are for 164 MB), an S3 service of ano
 and host-style addressing, a share that is really mounted from elsewhere, a keystore with a
 changed password, and the nightly and weekly timers firing by themselves (they were set up the
 same day).
+
+</details>
+
+<details>
+<summary><b>A restore onto a second server and an upgrade on it</b></summary>
 
 A restore onto a second server and an upgrade on it, on 29 December 2026. The second server
 (same type, another address, an inventory file of its own) was installed by
@@ -724,18 +845,7 @@ changes the schema of the database or merges initial objects, another feature re
 upgrade of the first server itself (it still runs 4.11.2), the way back with a restored
 database, and a database of a real size.
 
-Not tested: RHEL-family 9 (the playbook has a step for it that did not run here), Java 21,
-the default 2 GB heap on a larger server, a server of another provider or of your own (the
-name of the empty disk differs from one to the next), a login and work in midPoint
-through the ingress (only the login page was loaded that way), the monitoring role on arm64, and
-its path for a midPoint whose administrator password has already been changed (it then stops and
-says what to do by hand). Of the logs: a stack trace of midPoint on this server (its log had
-none that day), the rotation of midPoint's log at midnight and the disk playbook emptying it
-while the collector reads it, a receiver that stays away for longer than the hour, and the
-history of PostgreSQL's log before the first run (part of it was refused, because two files
-were then read into one stream). The image used has SELinux in
-permissive mode, so neither the labelling step nor the SELinux switch for nginx has been proven
-under enforcing.
+</details>
 
 ## Licence
 

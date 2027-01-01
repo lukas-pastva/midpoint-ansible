@@ -1,9 +1,19 @@
-# `tofu apply` in ../infra writes inventory.yml for you. Without it, copy this file to
-# inventory.yml and fill it in: any RHEL-family 9 or 10 server with one empty extra disk will do.
+# Copy to inventory.yml (not committed) and fill in. What is set under a server overrides the
+# defaults of group_vars/all.yml for that server only.
 midpoint:
   hosts:
     midpoint-vm:
       ansible_host: 203.0.113.30
       ansible_user: root
-      # the empty disk that gets the LVM volume group
+      # ansible_ssh_private_key_file: ~/.ssh/my-key
+      # the empty disk that gets the LVM volume group (`lsblk` on the server shows it)
       midpoint_data_device: /dev/sdb
+
+      # on a server with 4 GB of memory give midPoint less than the default 2 GB heap
+      # midpoint_mem_init: 768m
+      # midpoint_mem_max: 1536m
+
+      # the optional parts, each with its settings in the README
+      # midpoint_proxy_enabled: true
+      # monitoring_enabled: true
+      # backup_enabled: true

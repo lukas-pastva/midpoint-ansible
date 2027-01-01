@@ -29,7 +29,8 @@ midpoint_db_user: midpoint
 midpoint_db_password_file: "{{ midpoint_home }}/db-password"
 
 # TLS in front of midPoint, for when something outside the server has to reach it (a reverse
-# proxy, an ingress). Off by default: without it midPoint is reachable through an SSH tunnel only.
+# proxy, an ingress). Off by default: without it midPoint is meant to be reached through an SSH
+# tunnel only, with port 8080 closed by the firewall in front of the server.
 # nginx listens on this port with a certificate made on the server and passes requests to
 # midPoint on the loopback. The caller checks the certificate against midpoint_proxy_cert_name.
 midpoint_proxy_enabled: false

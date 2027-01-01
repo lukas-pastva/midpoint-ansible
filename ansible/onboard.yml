@@ -1,0 +1,235 @@
+---
+# Onboarding: a midPoint that already runs on a server gets what operating it needs around it.
+#
+#   monitoring_enabled   node_exporter, midpoint-exporter and a Prometheus agent that sends the
+#                        metrics out; with monitoring_logs_url a collector that sends the logs
+#   backup_enabled       pgBackRest and restic, their timers, the first backup, the restore test
+#
+# The settings are in the inventory, the same ones site.yml reads (README, "Onboarding").
+# Nothing of midPoint is installed, configured or restarted here, and the run ends by checking
+# that. PostgreSQL is restarted once, and only when backups are switched on for the first time:
+# the shipping of its write-ahead log starts no other way (backup_postgresql_restart: false
+# to choose the moment yourself).
+#
+# The run starts with a look at the server that changes nothing: is there a midPoint laid out
+# the way the roles and the runbooks expect to find one (README, "What has to be on the
+# server"). Where something is not where the settings say, it stops there and names it.
+#
+#   ansible-playbook onboard.yml -e onboard_only_check=true    # the look alone
+#   ansible-playbook onboard.yml                               # secrets in the environment, once
+- name: Put monitoring, logs and backups on a midPoint that already runs
+  hosts: midpoint
+  become: true
+  vars:
+    # the look alone: nothing is installed
+    onboard_only_check: false
+    onboard_restore_test_dir: "{{ backup_restore_test_dir | default('/var/lib/midpoint-restore-test') }}"
+    onboard_units: >-
+      {{ (['node_exporter', 'midpoint-exporter', 'prometheus-agent']
+          + (['alloy'] if monitoring_logs_url | length > 0 else [])
+          if monitoring_enabled | bool else [])
+         + (['midpoint-backup-full.timer', 'midpoint-backup-diff.timer', 'midpoint-backup-metrics.timer']
+            if backup_enabled | bool and not (backup_read_only | default(false) | bool) else []) }}
+
+  pre_tasks:
+    - name: A system the roles know
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'RedHat'
+          - ansible_facts.distribution_major_version in ['9', '10']
+        fail_msg: >-
+          The roles install with dnf and were written for the RHEL family 9 and 10; this is
+          {{ ansible_facts.distribution }} {{ ansible_facts.distribution_version }}.
+        quiet: true
+
+    - name: Look at the server (changes nothing)
+      ansible.builtin.shell: |
+        set -o pipefail
+        cd /
+        ok()      { echo "ok       $*"; }
+        missing() { echo "MISSING  $*"; }
+        note()    { echo "note     $*"; }
+        fs_of()   { df --output=target "$1" 2>/dev/null | tail -1; }
+
+        home={{ midpoint_home | quote }}
+        dir={{ midpoint_install_dir | quote }}
+        user={{ midpoint_user | quote }}
+        java={{ (midpoint_java_home ~ '/bin/java') | quote }}
+        url=http://127.0.0.1:{{ midpoint_http_port | int }}/midpoint
+        pgsvc={{ postgresql_service | quote }}
+        pgdata={{ postgresql_data | quote }}
+        pgbin={{ postgresql_bin | quote }}
+        db={{ midpoint_db_name | quote }}
+        schema={{ midpoint_db_user | quote }}
+
+        echo "--- midPoint"
+        if systemctl is-active --quiet midpoint; then
+          ok "service midpoint, running since $(systemctl show midpoint -p ActiveEnterTimestamp --value)"
+        else
+          missing "a running systemd service named midpoint"
+        fi
+        case "$(curl -s -m 15 "$url/actuator/health" || true)" in
+          *'"status":"UP"'*) ok "health UP at $url" ;;
+          *) missing "midPoint answering UP at $url/actuator/health (midpoint_http_port)" ;;
+        esac
+        if id "$user" > /dev/null 2>&1; then ok "user $user"; else missing "the user $user (midpoint_user)"; fi
+        for f in config.xml keystore.jceks log/midpoint.log; do
+          if [ -e "$home/$f" ]; then ok "$home/$f"; else missing "$home/$f (midpoint_home)"; fi
+        done
+        if [ -x "$dir/bin/ninja.sh" ]; then ok "$dir/bin/ninja.sh"; else missing "$dir/bin/ninja.sh (midpoint_install_dir)"; fi
+        if [ -x "$java" ]; then ok "$java"; else missing "$java (midpoint_java_home)"; fi
+
+        echo "--- PostgreSQL"
+        if systemctl is-active --quiet "$pgsvc"; then ok "service $pgsvc"; else missing "a running service $pgsvc (postgresql_service)"; fi
+        if [ -f "$pgdata/PG_VERSION" ]; then
+          version="$(cat "$pgdata/PG_VERSION")"
+          if [ "$version" = {{ postgresql_version | string | quote }} ]; then ok "data directory $pgdata, version $version"
+          else missing "version {{ postgresql_version }} in $pgdata, which holds $version (postgresql_version)"; fi
+        else
+          missing "the data directory $pgdata (postgresql_data)"
+        fi
+        if [ -x "$pgbin/pg_isready" ]; then ok "programs in $pgbin"; else missing "the programs of PostgreSQL in $pgbin (postgresql_bin)"; fi
+        tables="$(runuser -u postgres -- psql -qAtX -d "$db" -c "select count(*) from information_schema.tables
+                  where table_schema = '$schema' and table_name in ('m_user', 'ma_audit_event')" 2> /dev/null || true)"
+        if [ "$tables" = 2 ]; then ok "database $db: midPoint's native repository and its audit, in the schema $schema"
+        else missing "midPoint's native repository and audit in the database $db, schema $schema (midpoint_db_name, midpoint_db_user)"; fi
+
+        echo "--- file systems"
+        df -h --output=target,source,size,pcent / "$home" "$pgdata" | awk 'NR == 1 || !seen[$1]++' | sed 's/^/         /'
+        if [ "$(fs_of "$home")" = "$(fs_of "$pgdata")" ] || [ "$(fs_of "$home")" = / ] || [ "$(fs_of "$pgdata")" = / ]; then
+          note "the midPoint home and the database do not have a file system each:" \
+               "a disk alert names a file system, so it will not say which of the two is filling it"
+        else
+          ok "the midPoint home and the database have a file system each"
+        fi
+
+        echo "--- monitoring"
+        {% if monitoring_enabled | bool %}
+        echo "         metrics go to {{ monitoring_remote_write_url }} as {{ monitoring_instance }}"
+        echo "         logs {{ ('go to ' ~ monitoring_logs_url) if monitoring_logs_url | length > 0 else 'are not sent (monitoring_logs_url is empty)' }}"
+        exporter={{ midpoint_exporter_username | quote }}
+        if [ -s /etc/midpoint-exporter/midpoint-password ]; then
+          note "a password for the midPoint user $exporter is on the server already; the role checks that it still logs in"
+        elif [ -s /root/midpoint-administrator-initial-password ]; then
+          note "the role creates the read-only user $exporter in midPoint, with the initial password of the administrator"
+        else
+          note "the role cannot create the user $exporter in midPoint (no initial password of the administrator here):" \
+               "it will stop and say how to create it by hand"
+        fi
+        {% else %}
+        note "off (monitoring_enabled)"
+        {% endif %}
+
+        echo "--- backups"
+        {% if backup_enabled | bool %}
+        where={{ (('s3://' ~ backup_s3_bucket ~ ' at ' ~ backup_s3_endpoint) if backup_repository == 's3' else backup_directory) | quote }}
+        echo "         go to $where{{ ', which this server only reads' if backup_read_only | default(false) | bool else '' }}"
+        if rpm -q pgbackrest > /dev/null 2>&1; then ok "pgBackRest is installed"
+        elif dnf -q list --available pgbackrest > /dev/null 2>&1; then ok "pgBackRest can be installed from the repositories of this server"
+        else missing "the package pgbackrest in the repositories of this server (the PostgreSQL project's repository and EPEL have it)"; fi
+        {% if not (backup_read_only | default(false) | bool) %}
+        mode="$(runuser -u postgres -- psql -qAtX -c 'show archive_mode' 2> /dev/null || true)"
+        command="$(runuser -u postgres -- psql -qAtX -c 'show archive_command' 2> /dev/null || true)"
+        restart={{ 'yes' if backup_postgresql_restart | default(true) | bool else 'no' }}
+        case "$mode/$command" in
+          on/*pgbackrest*)
+            ok "PostgreSQL ships its write-ahead log with pgBackRest already: no restart" ;;
+          on/* | always/*)
+            missing "a write-ahead log nobody else ships: archive_command is already '$command'." \
+                    "Whether two tools may ship one log is for a person to decide, not for a playbook" ;;
+          off/*)
+            if [ "$restart" = yes ]; then
+              note "PostgreSQL will be restarted once, to start shipping its write-ahead log; midPoint reconnects by itself"
+            else
+              note "shipping of the write-ahead log needs one restart of PostgreSQL, which this run will not make" \
+                   "(backup_postgresql_restart is false): it will stop there and say so"
+            fi ;;
+          *)
+            missing "an answer from PostgreSQL about archive_mode" ;;
+        esac
+        work={{ onboard_restore_test_dir | quote }}
+        parent="$(dirname "$work")"
+        while [ ! -d "$parent" ]; do parent="$(dirname "$parent")"; done
+        if [ "$(fs_of "$parent")" = "$(fs_of "$pgdata")" ] || [ "$(fs_of "$parent")" = "$(fs_of "$home")" ]; then
+          missing "a place for the restore test on another file system than the database and the midPoint home:" \
+                  "$work is on $(fs_of "$parent") (backup_restore_test_dir)"
+        else
+          ok "the restore test works in $work, on another file system ($(fs_of "$parent")) than the database and the midPoint home"
+        fi
+        {% endif %}
+        {% else %}
+        note "off (backup_enabled)"
+        {% endif %}
+      args:
+        executable: /bin/bash
+      register: onboard_look
+      changed_when: false
+      check_mode: false
+
+    - name: Show what was found
+      ansible.builtin.debug:
+        msg: "{{ onboard_look.stdout_lines }}"
+
+    - name: Everything the roles and the runbooks rely on is there
+      ansible.builtin.assert:
+        that: onboard_look.stdout_lines | select('match', '^MISSING') | list | length == 0
+        fail_msg: >-
+          Not found on {{ inventory_hostname }}: {{ onboard_look.stdout_lines | select('match', '^MISSING')
+          | map('regex_replace', '^MISSING +', '') | join('; ') }}. Where midPoint or PostgreSQL
+          is laid out another way, set the variable named in brackets for this server in the
+          inventory. Nothing was changed.
+        quiet: true
+
+    - name: When midPoint started, to compare at the end
+      ansible.builtin.systemd_service:
+        name: midpoint
+      register: onboard_midpoint_before
+      check_mode: false
+
+    - name: Something to add is switched on
+      ansible.builtin.assert:
+        that: onboard_only_check | bool or monitoring_enabled | bool or backup_enabled | bool
+        fail_msg: >-
+          The server looks right, and there is nothing to add: set monitoring_enabled or
+          backup_enabled (or both) for {{ inventory_hostname }} in the inventory.
+        quiet: true
+
+    - name: The look was all that was asked for
+      ansible.builtin.meta: end_host
+      when: onboard_only_check | bool
+
+  roles:
+    - role: monitoring
+      when: monitoring_enabled | bool
+    - role: backup
+      when: backup_enabled | bool
+
+  post_tasks:
+    - name: What the onboarding left running, and midPoint
+      ansible.builtin.shell: |
+        cd /
+        echo "--- added"
+        for unit in {{ onboard_units | map('quote') | join(' ') }}; do
+          printf '%-34s %s\n' "$unit" "$(systemctl is-active "$unit")"
+        done
+        echo "--- left alone"
+        echo "midpoint, running since $(systemctl show midpoint -p ActiveEnterTimestamp --value)"
+        curl -s -m 15 http://127.0.0.1:{{ midpoint_http_port | int }}/midpoint/actuator/health
+        echo
+      args:
+        executable: /bin/bash
+      register: onboard_state
+      changed_when: false
+      check_mode: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ onboard_state.stdout_lines }}"
+
+    - name: The run did not restart midPoint
+      ansible.builtin.assert:
+        that: onboard_midpoint_before.status.ActiveEnterTimestamp in onboard_state.stdout
+        fail_msg: >-
+          midPoint ran since {{ onboard_midpoint_before.status.ActiveEnterTimestamp }} when this run began and does
+          not any more: something restarted it meanwhile.
+        quiet: true

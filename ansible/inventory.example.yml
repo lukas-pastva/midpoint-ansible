@@ -6,14 +6,22 @@ midpoint:
       ansible_host: 203.0.113.30
       ansible_user: root
       # ansible_ssh_private_key_file: ~/.ssh/my-key
-      # the empty disk that gets the LVM volume group (`lsblk` on the server shows it)
-      midpoint_data_device: /dev/sdb
 
+      # what onboard.yml adds to a midPoint that runs, each with its settings in the README
+      # monitoring_enabled: true
+      # backup_enabled: true
+
+      # where a midPoint that site.yml did not install is laid out another way; the whole list is
+      # under "What has to be on the server" in the README
+      # midpoint_install_dir: /opt/midpoint
+      # midpoint_home: /opt/midpoint/var
+      # postgresql_version: 16
+
+      # for site.yml only (docs/install.md): the empty disk that gets the LVM volume group
+      # (`lsblk` on the server shows it)
+      midpoint_data_device: /dev/sdb
       # on a server with 4 GB of memory give midPoint less than the default 2 GB heap
       # midpoint_mem_init: 768m
       # midpoint_mem_max: 1536m
-
-      # the optional parts, each with its settings in the README
+      # nginx with TLS in front of midPoint
       # midpoint_proxy_enabled: true
-      # monitoring_enabled: true
-      # backup_enabled: true
